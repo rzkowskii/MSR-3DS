@@ -1,0 +1,8 @@
+#ifndef MSR_ASSET_PACKET_H
+#define MSR_ASSET_PACKET_H
+
+typedef enum {
+    ASSET_PACKET_MISSING, ASSET_PACKET_INVALID, ASSET_PACKET_IO, ASSET_PACKET_READY
+} AssetPacketStatus;
+
+#endif
