@@ -50,3 +50,16 @@ python3 -I -B -m unittest discover -s tests
 For a local integration check, use a new output folder, run the [Starter build](README.md#build-your-copy) and verify its inventory **before** playing or changing any settings. From the resulting `3ds/msr3ds` directory, run `shasum -a 256 -c PACK-SHA256.txt`. On a system with GNU coreutils, `sha256sum -c` also works.
 
 Then open Quick Race, start Buchanan North, accelerate, brake and accelerate again. Confirm the car moves, the HUD updates and Pause returns control. Exit normally and reopen your profile to check save persistence.
+
+### Check Time Attack
+
+From the project root, run the command for your build. Point it at the converted folder on your computer.
+
+```sh
+python3 -I -B tests/test_time_attack.py starter "$HOME/Games/MSR-3DS/3ds/msr3ds"
+python3 -I -B tests/test_time_attack.py full "$HOME/Games/Full/MSR-3DS/3ds/msr3ds"
+```
+
+The [checker](tests/test_time_attack.py) reads the circuit list and checks the day and night copies of `events/time_attack.bin` for each installed circuit. It expects four pairs for Starter or 253 for Full. Both copies must match and describe a single three-lap Time Attack. A chapter event in `selected_event.bin` can be a Hot Lap, so it cannot stand in for a missing Time Attack file.
+
+This check leaves the pack unchanged. To test the race itself, drive three laps of the same circuit by day and at night and confirm that each run reaches the results screen.

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/rzkowskii/MSR-3DS/archive/refs/heads/main.zip"><strong>Download the builder</strong></a> ·
+  <a href="https://github.com/rzkowskii/MSR-3DS/archive/refs/heads/dev.zip"><strong>Download the dev builder</strong></a> ·
   <a href="#build-your-copy">Get on the grid</a> ·
   <a href="https://raw.githubusercontent.com/rzkowskii/MSR-3DS/main/media/quick-race.mp4">Watch all three cities</a> ·
   <a href="#under-the-bonnet">Explore the engine</a>
@@ -51,7 +51,7 @@ The download includes the native `.3dsx` engine and a local conversion tool. You
 - **Computer** · Use Python 3.11+ and a C11 compiler available as `cc`. On macOS, install Python and the Xcode Command Line Tools. On Linux, install Python and your distribution’s C build tools. The Linux file picker uses Tk. The command line works without Tk.
 - **Windows** · Use the Linux commands in WSL with Python and a C compiler installed there. Extract the project and build on the Linux filesystem. A disc on the C drive can be selected via `/mnt/c/…`.
 
-[Download the ZIP](https://github.com/rzkowskii/MSR-3DS/archive/refs/heads/main.zip) and extract it. Choose an empty destination on your computer. Allow room for the temporary conversion files.
+[Download the dev ZIP](https://github.com/rzkowskii/MSR-3DS/archive/refs/heads/dev.zip) and extract it. Choose an empty destination on your computer. Allow room for the temporary conversion files.
 
 | Build | What you get | Suggested free workspace |
 | --- | --- | ---: |
@@ -137,7 +137,11 @@ The project uses a **clean-room engine approach**. Its C implementation runs dir
 
 ### Development status
 
-The engine has run on a physical New 2DS XL. This is a work in progress. The public builder uses the port’s menus while the original front-end layouts are being refined. Performance varies by scene. Full catalogue conversion does not certify every event, save path or opponent combination. Original-model 3DS performance is unverified.
+**14 December 2026 · Development build** — The Full conversion produced 253 circuits and 642 garage variants. The new [Time Attack check](BUILDING.md#check-time-attack) verified matching three-lap events in all 253 day and night pairs. The four Starter circuits passed too. A Quick Race in Shinjuku with three rivals ran in Azahar.
+
+On a New 2DS XL, the earlier 1215r3 build loaded five rivals on Pacific 01, saved successfully and resumed twice after sleep. Both races ended early. Performance was mostly around 30 fps in that session. The current build with the new launcher icon still needs a full race on hardware.
+
+The public builder uses the port’s menus while the original front-end layouts are being refined. Event coverage and performance testing are ongoing. Original-model 3DS performance is unverified.
 
 [Developer build and verification notes](BUILDING.md) · [Report an issue](https://github.com/rzkowskii/MSR-3DS/issues)
 
