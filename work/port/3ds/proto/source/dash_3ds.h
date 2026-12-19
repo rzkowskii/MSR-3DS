@@ -66,6 +66,8 @@ void dash3dsClose(void);
 /* The backdrop reader thread (and any staged read) is stopped and joined: when the page changes again, before the card is
  * written (a save commit), and at close / APT suspend / sleep / exit.  The next frame starts the read again. */
 void dash3dsStopReader(void);
+/* One-frame status before a load or save. Join the reader and show it at full brightness without reading more art. */
+void dash3dsPrepareBanner(const char *title);
 /* Both screens one flat menu colour: the first frame of a menus session and the first after a race, while the first page is
  * still being read (the screens would otherwise keep the intro's or the race's last frame and a black console). */
 void dash3dsDrawHold(void);

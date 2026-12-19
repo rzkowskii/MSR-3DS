@@ -325,6 +325,32 @@ static bool trialPreview(const MenusFlow *f, MenusEventPreview *p)
 	return true;
 }
 
+void menusViewLoadingTitle(const MenusFlow *f, char *out, int size)
+{
+	if (!out || size <= 0) return;
+	const MenusLaunch *l = &f->launch;
+	const char *name;
+	if (l->watchDemo) name = l->exhibition ? "Exhibition" : "Watch Demo";
+	else if (l->freeDrive) name = l->source == MENUS_SRC_CHAPTER ? "Practice" : "Free Drive";
+	else if (l->trialKind == MENUS_TRIAL_SPEED) name = "Speed Challenge";
+	else if (l->trialKind == MENUS_TRIAL_FILE) name = "Time Trial";
+	else if (l->source == MENUS_SRC_TIMEATTACK) name = l->ghostAttack ? "Ghost Attack" : "Time Attack";
+	else if (l->source == MENUS_SRC_QUICK) {
+		const char *laps = l->laps == 1 ? "lap" : "laps";
+		if (l->quickOppCount > 0)
+			snprintf(out, size, "Quick Race   %d %s   %d cars", l->laps, laps, l->quickOppCount + 1);
+		else snprintf(out, size, "Quick Race   %d %s   Solo", l->laps, laps);
+		return;
+	} else {
+		name = menusModeName(f->pack, l->mode);
+		if (l->circuitCount > 1) {
+			snprintf(out, size, "%s   %u / %u", name, l->circuitIndex + 1, l->circuitCount);
+			return;
+		}
+	}
+	snprintf(out, size, "%s", name);
+}
+
 bool menusViewEventPreview(const MenusFlow *f, MenusEventPreview *p)
 {
 	if (!p || !f || !f->pack) return false;

@@ -20,6 +20,9 @@ typedef struct {
 	MenusMap map;
 } MenusEventPreview;
 
+/* Title above the loading message. Use the confirmed launch, without opening the circuit pack. */
+void menusViewLoadingTitle(const MenusFlow *flow, char *out, int size);
+
 /* Top screen for events, areas, circuits and race setup. Reads only the in-memory catalog and current profile. */
 bool menusViewEventPreview(const MenusFlow *flow, MenusEventPreview *preview);
 

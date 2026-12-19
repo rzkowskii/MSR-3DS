@@ -977,14 +977,17 @@ static MenusAction runTouch(MenusFlow *flow, int benchmarkRace, unsigned *budget
 				const MenusSplashInfo *sp = flow->state == MENUS_SPLASH ? menusSplashInfo(flow->splashIndex) : NULL;
 				/* A new page's backdrops (two 256 KB card reads, 175 ms in one frame) come in a slice a frame; until
 				 * they are in nothing is drawn and the screens keep the last page (T8's PAGEHITCH numbers). */
-				/* The "Saving game..." / "LOADING ..." banner must show before the card is busy for seconds: that frame
-				 * does not wait for the page's backdrop (a read in flight is dropped; the page draws on its menu
-				 * colour) (E125 Q4c). */
+				/* E125 Q4c. Reuse the last complete art for the one banner frame. A cancelled read has
+				 * invalidated both textures, so the normal fallback draws instead. Applying a new page style
+				 * here would synchronously read two files and fade the only status frame to black. */
 				const bool banner = saving || a == MENUS_ACT_START_RACE;
-				if (banner) dash3dsStopReader();
 				if (banner || dash3dsBackgroundReady(g_root, sp ? sp->backdrop : backgroundFor(flow->state), 8)) {
 					drew = true;
-					if (sp) {
+					if (banner) {
+						char heading[48];
+						if (!saving) menusViewLoadingTitle(flow, heading, sizeof heading);
+						dash3dsPrepareBanner(saving ? pageTitleFor(flow->state) : heading);
+					} else if (sp) {
 						/* Each splash page has its own backdrop. Setting the page style's first made both be read
 						 * from the card again every frame (3 fps, and the fade never left black). */
 						dash3dsSetPageTitle(pageTitleFor(MENUS_SPLASH));

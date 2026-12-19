@@ -413,8 +413,9 @@ static struct {
 static void bgWorker(void *arg)
 {
 	(void)arg;
-	for (int s = 0; s < 2 && !g_wk.cancel; s++) {
+	for (int s = 0; s < 2 && !__atomic_load_n(&g_wk.cancel, __ATOMIC_ACQUIRE); s++) {
 		g_wk.ok[s] = false;
+		if (!g_bg[s].inited) continue;   /* no file when the main thread checked for the first allocation */
 		FILE *f = fopen(g_wk.path[s], "rb");
 		if (!f) continue;
 		unsigned char hdr[12] = {0};
@@ -423,7 +424,7 @@ static void bgWorker(void *arg)
 		ok = ok && (hdr[8] | (hdr[9] << 8)) == BG_TEX_W && (hdr[10] | (hdr[11] << 8)) == BG_TEX_H && w && w <= BG_TEX_W &&
 		     h && h <= BG_TEX_H;
 		unsigned done = 0;
-		while (ok && done < BG_PIXEL_BYTES && !g_wk.cancel) {
+		while (ok && done < BG_PIXEL_BYTES && !__atomic_load_n(&g_wk.cancel, __ATOMIC_ACQUIRE)) {
 			const unsigned n = BG_PIXEL_BYTES - done < BG_WORKER_CHUNK ? BG_PIXEL_BYTES - done : BG_WORKER_CHUNK;
 			ok = fread((unsigned char *)g_bg[s].tex.data + done, 1, n, f) == n;
 			if (msrHostReadDelay) msrHostReadDelay(n);
@@ -440,12 +441,12 @@ static void bgWorker(void *arg)
 static void workerStop(void)
 {
 	if (!g_wk.th) return;
-	g_wk.cancel = 1;
+	__atomic_store_n(&g_wk.cancel, 1, __ATOMIC_RELEASE);
 	threadJoin(g_wk.th, U64_MAX);
 	threadFree(g_wk.th);
 	g_wk.th = NULL;
 	g_wk.state = 0;
-	g_wk.cancel = 0;
+	__atomic_store_n(&g_wk.cancel, 0, __ATOMIC_RELAXED);
 }
 
 static struct {
@@ -469,12 +470,18 @@ static void stageAbandon(void)
 
 static void stageAbandonIfOn(void) { if (g_stage.on) stageAbandon(); }
 
-/* The reader thread exists only while a backdrop pair is being read in the menus.  It is joined (a read in flight stops at
- * the next 16 KB chunk) when the page changes again, when the menus close (dash3dsClose, before a race loads) and on
- * APT suspend / sleep / exit; the next frame starts the read again from the page that is then wanted. */
+/* A page change polls until the reader stops. Loading a race, closing the menus,
+ * suspending, sleeping or exiting must join immediately before reusing memory. */
 static void begin(C3D_RenderTarget *t, u32 clear);
 
 void dash3dsStopReader(void) { stageAbandonIfOn(); }
+
+void dash3dsPrepareBanner(const char *title)
+{
+	dash3dsStopReader();
+	g_fade = 0.0f;
+	dash3dsSetPageTitle(title);
+}
 
 void dash3dsDrawHold(void)
 {
@@ -512,6 +519,15 @@ static Thread wkCreate(void)
 	return t;
 }
 
+/* Keep the last presented frame while the reader owns the textures. */
+static bool bgWaitForReader(void)
+{
+#ifdef MSR_HOST_SCREEN_TEXT
+	usleep(16667);   /* Host frames have no real display sync. */
+#endif
+	return false;
+}
+
 bool dash3dsBackgroundReady(const char *root, const char *pic, unsigned budgetMs)
 {
 	if (!g_open) return true;
@@ -521,7 +537,17 @@ bool dash3dsBackgroundReady(const char *root, const char *pic, unsigned budgetMs
 		return true;
 	}
 	char path[160];
-	if (g_stage.on && strcmp(g_stage.name, pic)) stageAbandon();   /* the page changed again */
+	/* A page switch can leave the current frame on screen. Ask the reader to stop and
+	 * keep polling instead of waiting for an SD read on the drawing thread. A quick
+	 * return to the same picture must also discard the cancelled, partial pair. */
+	if (g_stage.on && (strcmp(g_stage.name, pic) ||
+	                   (g_stage.threaded && __atomic_load_n(&g_wk.cancel, __ATOMIC_ACQUIRE)))) {
+		if (g_stage.threaded) {
+			__atomic_store_n(&g_wk.cancel, 1, __ATOMIC_RELEASE);
+			if (__atomic_load_n(&g_wk.state, __ATOMIC_ACQUIRE) != 2) return bgWaitForReader();
+		}
+		stageAbandon();
+	}
 	if (!g_stage.on) {
 		/* files already held in memory cost a copy, not a card read */
 		snprintf(path, sizeof path, "%sbg/%s.b.msbg", root, pic);
@@ -533,12 +559,13 @@ bool dash3dsBackgroundReady(const char *root, const char *pic, unsigned budgetMs
 		g_stage.since = bgNow();
 		g_bgName[0] = '\0';   /* the pair is being replaced: coming back to the old page must read it again */
 		g_bg[0].valid = g_bg[1].valid = false;
-		/* A texture is allocated only for a file that exists (a pack without backdrops keeps its 512 KiB for the race, as the
-		 * sliced path always did); none present: no thread, the sliced path ends it in this frame, quietly. */
+		/* Probe only to decide whether to allocate a texture. Once it exists, let the worker open each new
+		 * file once. Packs without art still keep the 512 KiB for the race. */
 		bool threaded = false;
 		{
 			bool all = true;
 			for (int k = 0; k < 2; k++) {
+				if (g_bg[k].inited) { threaded = true; continue; }
 				snprintf(path, sizeof path, "%sbg/%s.%c.msbg", root, pic, k ? 't' : 'b');
 				FILE *probe = fopen(path, "rb");
 				if (!probe) continue;
@@ -556,7 +583,7 @@ bool dash3dsBackgroundReady(const char *root, const char *pic, unsigned budgetMs
 		if (threaded) {
 			snprintf(g_wk.path[0], sizeof g_wk.path[0], "%sbg/%s.b.msbg", root, pic);
 			snprintf(g_wk.path[1], sizeof g_wk.path[1], "%sbg/%s.t.msbg", root, pic);
-			g_wk.cancel = 0;
+			__atomic_store_n(&g_wk.cancel, 0, __ATOMIC_RELAXED);
 			g_wk.state = 1;
 			{ AudioPlayerStats st; audioPlayerStats(&st); g_wkUnder0 = st.underruns; }
 			g_wk.th = wkCreate();
@@ -566,12 +593,7 @@ bool dash3dsBackgroundReady(const char *root, const char *pic, unsigned budgetMs
 	}
 	if (g_stage.threaded) {
 		g_stage.frames++;
-		if (__atomic_load_n(&g_wk.state, __ATOMIC_ACQUIRE) != 2) {
-#ifdef MSR_HOST_SCREEN_TEXT
-			usleep(16667);   /* host frames are not paced: one vsync of real time per waiting frame, as the console's FrameBegin */
-#endif
-			return false;
-		}
+		if (__atomic_load_n(&g_wk.state, __ATOMIC_ACQUIRE) != 2) return bgWaitForReader();
 		threadJoin(g_wk.th, U64_MAX);
 		threadFree(g_wk.th);
 		g_wk.th = NULL;
