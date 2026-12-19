@@ -16,6 +16,43 @@ import frontend_bg_pack as backdrop
 import pica_tex
 import vehicle_plate
 import vpak
+import world_materials
+
+
+class TextureCacheTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.cached = Path(folder.name) / "city_024.tex"
+        self.staged = self.cached.with_name(".worker.city_024.tex")
+        self.staged.write_bytes(b"texture")
+
+    def test_two_writers_with_an_active_reader(self):
+        self.cached.write_bytes(b"texture")
+        with self.cached.open("rb") as reader:
+            world_materials.publish_cached_file(self.staged, self.cached)
+            self.assertEqual(reader.read(), b"texture")
+        self.assertEqual(self.cached.read_bytes(), b"texture")
+        self.assertFalse(self.staged.exists())
+
+    def test_concurrent_windows_publication(self):
+        for error in (FileExistsError, PermissionError):
+            with self.subTest(error=error), patch.object(world_materials.os, "rename", side_effect=error):
+                self.cached.write_bytes(b"texture")
+                self.staged.write_bytes(b"texture")
+                world_materials.publish_cached_file(self.staged, self.cached)
+                self.assertEqual(self.cached.read_bytes(), b"texture")
+                self.assertFalse(self.staged.exists())
+
+    def test_missing_or_different_cache_does_not_hide_write_errors(self):
+        with patch.object(world_materials.os, "rename", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                world_materials.publish_cached_file(self.staged, self.cached)
+            self.cached.write_bytes(b"different")
+            with self.assertRaises(PermissionError):
+                world_materials.publish_cached_file(self.staged, self.cached)
+        self.assertEqual(self.cached.read_bytes(), b"different")
+        self.assertEqual(self.staged.read_bytes(), b"texture")
 
 
 @unittest.skipUnless(pack.msr_native.host() or shutil.which("cc"), "requires native converters")

@@ -64,6 +64,8 @@ The free-space estimates allow for a temporary copy of the dropped image. The bu
 
 Open **MSR-3DS.3ds** in Azahar. The program and all converted data are inside that one file. If your file picker only shows `.cci`, rename the file to `MSR-3DS.cci`. Saves and settings live on the emulator’s SD card, so keep that directory if you replace the image.
 
+If a fresh profile shows **No sound** and mentions `/3ds/dspfirm.cdc`, you can still race. For sound, place your own console’s `dspfirm.cdc` in `3ds/` on Azahar’s virtual SD card. The builder leaves firmware out of the image.
+
 ### Play on a handheld
 
 Use a homebrew-enabled 3DS or 2DS and select **.3dsx** or **Both**. Reserve at least 2 GiB on the card for Starter or 4 GiB for Full.
@@ -135,6 +137,7 @@ On New models you can also use **ZR / ZL** for the pedals and the **C Stick** to
   <img src="media/rain.png" width="45%" alt="A wet midnight start in San Francisco with brake lamps and shadows">
 </p>
 
+- **Disc Builder** · Parallel builds on Windows can now share city textures even while another circuit is reading them. If a build stops, open **Build details** to see the original conversion error.
 - **Handheld settings** · In **Options → Settings**, press **Y** for **3DS setup**. Pick **400 Fast** or **800 Sharp** where available, choose the Circle Pad dead zone and adjust pedal response. Move the pad to try the live steering bar. **START** applies changes for this session. **Y** saves them to the SD card. **X** previews the defaults and **B** cancels. The two settings slots are separate from career saves.
 - **Night driving** · Keep **Original** lighting or choose **+** or **++** to brighten dark roads. Use the night button on the race dashboard to compare levels. Road shadows and tyre marks now darken only covered pixels, and tyre smoke fades at the edges. This targets the white rectangle reported beneath the car.
 - **Race performance** · The renderer reuses unchanged city geometry, starts rear-view visibility work earlier, sends fewer changed indices to the GPU and batches car parts and track effects. The touch screen updates less often than the race display. Original models target 30 fps. New models switch between 30 and 60 fps as the workload changes.
@@ -167,13 +170,15 @@ You can also pass an individual `msr.log` file or add `--json`. Look for your **
 
 | Tested | Result |
 | --- | --- |
-| Builder | All 62 tests passed on Apple silicon with Python 3.11, 3.13 and 3.15, and on Linux x64 with Python 3.13. Windows x64 under Wine passed 58 tests and skipped four that require POSIX tools or symbolic links |
+| Builder | All 68 tests passed on Apple silicon with Python 3.11, 3.13 and 3.15, and on Linux x64 with Python 3.13. Windows x64 under Wine passed 64 tests and skipped four that require POSIX tools or symbolic links |
 | Double-click launchers | The macOS `.command`, Windows `.cmd` under Wine and Linux `.desktop` via GIO opened the local builder from paths with spaces |
 | Starter conversion | The macOS drag-and-drop build from a multi-track BIN set matched the ISO builds on Linux x64 and Windows x64 under Wine. All 637 asset checksums agreed across the three builds with the same time zone |
+| Cancellation and retry | A test client cancelled an ISO transfer and retried it in the Linux x64 and Windows x64 launchers. Both produced a Starter `.3ds` and SD folder. All 637 asset checksums matched. The Windows test used three workers under Wine |
 | Full conversion | 253 circuits, 642 garage variants and 628 event grids. All 639 asset checksums matched between the drag-and-drop and command-line builds on macOS. All 641 embedded files passed readback with both supported versions of makerom |
 | [Time Attack](BUILDING.md#check-time-attack) | Day and night event data passed on all 253 Full and eight Starter routes. On both host profiles, a three-lap daytime run on St James 09 saved its best lap and mileage. Both values carried over into a night run after a restart |
 | Standalone `.3ds` in Azahar | Full ran six-car Quick Races in all three cities and restored settings after restart. Starter completed a three-lap Time Attack on a fresh profile, saved the best lap and exited cleanly |
 | SD folder in Azahar | Six-car midnight race in heavy rain on both hardware profiles. The original-model profile used two display refreshes per frame. Both report buttons wrote to the virtual SD card |
+| Night lighting | In a six-car midnight race on Pacific 01, both Azahar profiles saved five reports and the road brightened at each level. No white rectangle appeared under the car in 32 stationary frames. A separate driving test on the host confirmed that shadows and tyre marks only darkened pixels and daytime images were unchanged |
 | Host driving tests | Six-car starts passed on all 253 Full routes at night in heavy rain and all eight Starter routes by day. Both original and New profiles stayed within the modelled memory limits |
 | Renderer comparison | A host test across all 253 circuits by day and night measured 59.8% fewer bytes submitted for cache flushing in the main and rear-view city index buffers. Drawn geometry matched. |
 

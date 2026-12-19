@@ -51,6 +51,18 @@ def write_city_texture(path, w, h, rgba, lower_levels=()):
 KIND_CITY, KIND_BARRIER, KIND_ROUTE = 0, 1, 2
 
 
+def publish_cached_file(staged, cached):
+    """Publish a complete texture or format file shared by parallel circuit builds."""
+    try:
+        # Windows rename leaves the winner in place, even if another worker is
+        # reading it. On POSIX the rename atomically replaces equivalent bytes.
+        os.rename(staged, cached)
+    except (FileExistsError, PermissionError):
+        if not cached.is_file() or staged.read_bytes() != cached.read_bytes():
+            raise
+        staged.unlink()
+
+
 def texture_cache_dir(root, area_bytes, t_bytes, mipmaps):
     """MSR_TEXTURE_CACHE: the converted city textures of one area, shared by its circuits.
 
@@ -179,8 +191,8 @@ def main():
                     shutil.copyfile(args.pack / name, tmp)
                     tmp_fmt = cache / ('.%d.%s' % (os.getpid(), cached.with_suffix('.fmt').name))
                     tmp_fmt.write_text(formats[index] + '\n', encoding='utf-8', newline='\n')
-                    os.replace(tmp_fmt, cached.with_suffix('.fmt'))
-                    os.replace(tmp, cached)
+                    publish_cached_file(tmp_fmt, cached.with_suffix('.fmt'))
+                    publish_cached_file(tmp, cached)
         count = len(tris) * 3
         # 0 opaque, 1 binary cutout, 2 straight-alpha blend. Keep graded alpha.
         mode = {'rgb565': 0, 'rgba5551': 1, 'rgba4': 2}[formats[index]]

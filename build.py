@@ -193,6 +193,10 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except subprocess.CalledProcessError as exc:
+        # The packer already wrote its diagnostic to the shared output stream.
+        # Keep it visible instead of ending with the full command and paths.
+        sys.exit(exc.returncode if exc.returncode > 0 else 1)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         sys.exit(f"\nBuild stopped   {exc}")
     except KeyboardInterrupt:

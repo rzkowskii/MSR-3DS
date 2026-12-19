@@ -2,6 +2,7 @@
 import contextlib
 import hashlib
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -56,6 +57,14 @@ class LauncherTests(unittest.TestCase):
             self.convert()
         self.assertEqual(self.image.read_bytes(), b"fake")
         self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_packer_failure_preserves_the_original_diagnostic(self):
+        worker_error = subprocess.CalledProcessError(7, ["pack.py", "--source", "private"])
+        with patch.object(sys, "argv", ["build.py", "--check", str(self.image)]), \
+                patch.object(build.disc, "extract", side_effect=worker_error), \
+                self.assertRaises(SystemExit) as result:
+            runpy.run_path(build.__file__, run_name="__main__")
+        self.assertEqual(result.exception.code, 7)
 
     def test_conversion_error_leaves_no_launcher(self):
         with patch.object(build.disc, "extract"), patch.object(build.subprocess, "run",

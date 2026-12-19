@@ -40,6 +40,14 @@ def free_bytes(folder):
     return shutil.disk_usage(folder).free
 
 
+def log_message(raw, work):
+    # Tracebacks may quote a Windows path with doubled backslashes.
+    line = raw.strip()
+    for path, label in ((str(work), "workspace"), (str(Path.home()), "~")):
+        line = line.replace(repr(path)[1:-1], label).replace(path, label)
+    return line if len(line) <= 300 else line[:297] + "..."
+
+
 def status_line(line):
     """Report real converter counters. No time estimates during the long verification pass."""
     for label, phase in (("Extracting disc files", "Reading disc"), ("Circuit", "Building circuits"),
@@ -175,10 +183,10 @@ class Session:
                     start_new_session=not windows, creationflags=subprocess.CREATE_NO_WINDOW if windows else 0)
             with self.process.stdout as stream:
                 for raw in stream:
-                    line = raw.strip().replace(str(work), "workspace").replace(str(Path.home()), "~")
+                    line = log_message(raw, work)
                     if line:
                         with self.lock:
-                            self.history.append(line[-300:])
+                            self.history.append(line)
                             update = status_line(line)
                             if update:
                                 self.title, self.done, self.total = update
@@ -188,8 +196,9 @@ class Session:
                 if self.stopping:
                     return
                 if code:
-                    detail = self.history[-1] if self.history else "Unknown conversion error"
-                    raise ValueError(detail.removeprefix("Build stopped").strip())
+                    if not self.history or status_line(self.history[-1]):
+                        raise ValueError(f"Converter stopped with exit code {code}. See Build details.")
+                    raise ValueError(self.history[-1].removeprefix("Build stopped").strip())
                 result = work / "MSR-3DS"
                 if self.output != "3dsx":
                     image.validate(result / image.NAME)

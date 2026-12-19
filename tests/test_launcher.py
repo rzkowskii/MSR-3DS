@@ -173,6 +173,33 @@ class SessionTests(LocalTests):
         self.assertEqual(source.read_bytes(), b"disc")
         self.assertFalse(list(self.parent.glob(".msr-*")))
 
+    @patch.object(session.disc, "inspect")
+    def test_converter_error_uses_the_reason_and_shortens_paths(self, inspect):
+        self.job.command[-1] = """
+import sys
+work = sys.argv[sys.argv.index("--output") + 1]
+print("PermissionError: Access denied " + repr(work) + " " + "x" * 360)
+sys.exit(1)
+"""
+        self.job.prepare(self.args)
+        self.job.append(0, b"disc")
+        status = self.run_job()
+        self.assertEqual(status["state"], "failed")
+        self.assertTrue(status["error"].startswith("PermissionError: Access denied 'workspace'"))
+        self.assertLessEqual(len(status["error"]), 300)
+        self.assertFalse(list(self.parent.iterdir()))
+
+    @patch.object(session.disc, "inspect")
+    def test_unexpected_worker_exit_does_not_report_progress_as_an_error(self, inspect):
+        self.job.command[-1] = "print('Circuit 2/8')\nraise SystemExit(7)"
+        self.job.prepare(self.args)
+        self.job.append(0, b"disc")
+        status = self.run_job()
+        self.assertEqual(status["state"], "failed")
+        self.assertIn("exit code 7", status["error"])
+        self.assertEqual(status["progress"], ["Circuit 2/8"])
+        self.assertFalse(list(self.parent.iterdir()))
+
     def test_conversion_counters(self):
         self.assertEqual(session.status_line("Circuit (17/253)"), ("Building circuits", 17, 253))
         self.assertEqual(session.status_line("Garage 2/69"), ("Building garage", 2, 69))
