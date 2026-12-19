@@ -27,7 +27,70 @@ HITCH = ('FRAME HITCH frame=12 total=83.6 ms input=0.0 sim=64.3 draw=18.8 presen
 LOAD = 'ARCHIVE LOAD session=2 lookups=9 index_reads=1 index_hits=8 run_reads=0 run_hits=0 data_reads=5 bytes=1700'
 
 
+QUICK = """QUICK RACE hour=9 rain=0 fog=0 opps=2 demo=0
+HANDLING setup session=2 circuit=PACIFIC 01 race=-1 path=vehicle_sim
+PHASE run
+OPPONENT SNAPSHOT session=2 attempt=1 race=-1 stage=1 stages=1 reason=finish gate_clock_ms=40024 player_finish_ms=40001 admitted=2 gates_mapped=1 rows=2
+OPPONENTS places (car 0 = player)=1,3,2 player_finished=1
+OPPONENTS result places=1,2,3 held_ms=15018 pair_contacts=0
+KUDOS result race=-1 abandoned=0 finalized=1 scored=0 outcome=-1 event=0.0"""
+
+
 class TestPlaytest(unittest.TestCase):
+    def test_quick_race_finish(self):
+        rows = QUICK.splitlines()
+        data = run(VIEW, DRIVE, *rows)
+        self.assertEqual(data['sessions'][2]['quick_finish'],
+                         dict(session=2, attempt=1, finish_ms=40001, cars=3, place=1))
+        self.assertFalse(data['warnings'])
+        for i, line in enumerate(rows):
+            with self.subTest(missing=line):
+                s = run(VIEW, DRIVE, *rows[:i], *rows[i+1:])['sessions'][2]
+                self.assertNotIn('quick_finish', s)
+
+    def test_quick_race_requires_matching_results(self):
+        for key, altered in [('demo=0', 'demo=1'), ('opps=2', 'opps=3'), ('session=2 attempt', 'session=3 attempt'),
+                             ('attempt=1', 'attempt=0'), ('reason=finish', 'reason=timeout'),
+                             ('40001', '-1'), ('40001', '40025'), ('40001', '0'), ('rows=2', 'rows=3'),
+                             ('gates_mapped=1', 'gates_mapped=0'), ('1,3,2', '1,2,2'),
+                             ('1,2,3', '2,1,3'), ('1,2,3', '1,2'), ('player_finished=1', 'player_finished=0'),
+                             ('abandoned=0', 'abandoned=1'), ('finalized=1', 'finalized=0'),
+                             ('KUDOS result race=-1', 'KUDOS result race=2')]:
+            with self.subTest(field=key, value=altered):
+                self.assertIn(key, QUICK)
+                lines = QUICK.replace(key, altered).splitlines()
+                s = run(VIEW, DRIVE, *lines)['sessions'][2]
+                self.assertNotIn('quick_finish', s)
+
+    def test_quick_race_evidence_stays_in_one_attempt(self):
+        lines = QUICK.splitlines()
+        for boundary in ('PHASE frontend', 'PHASE run', 'RACEORDER restart records=none',
+                         'SESSION PERF session=2 outcome=run-ended frames=580',
+                         'HANDLING setup session=3 circuit=PACIFIC 02 race=-1 path=vehicle_sim',
+                         'OPPONENT SNAPSHOT session=2 attempt=2 race=-1 reason=timeout'):
+            with self.subTest(boundary=boundary):
+                report = run(VIEW, DRIVE, *lines[:-1], boundary, lines[-1])
+                self.assertNotIn('quick_finish', report['sessions'][2])
+        other = QUICK.replace('session=2', 'session=3').splitlines()
+        report = run(VIEW, DRIVE, *lines[:5], *other)
+        self.assertNotIn('quick_finish', report['sessions'][2])
+        self.assertEqual(report['sessions'][3]['quick_finish']['place'], 1)
+
+    def test_race_queue(self):
+        queue = 'LOG race queue session=2 peak_bytes=16886 capacity_bytes=32768 dropped=0'
+        self.assertNotIn('log_queue', run(VIEW, DRIVE)['sessions'][2])
+        report = run(VIEW, DRIVE, queue)
+        self.assertFalse(report['warnings'])
+        self.assertEqual(report['sessions'][2]['log_queue'], dict(peak_bytes=16886, capacity_bytes=32768, dropped=0))
+        lost = run(VIEW, DRIVE, queue.replace('dropped=0', 'dropped=12'))
+        self.assertEqual(lost['warnings'], ['session 2 recorder dropped 12 lines'])
+        for bad in (queue[:-1], queue.replace('16886', '32769'), queue.replace('32768', '0'),
+                    queue.replace('dropped=0', 'dropped=-1'), queue.replace('16886', 'bad')):
+            malformed = run(VIEW, DRIVE, bad)
+            self.assertTrue(malformed['warnings'])
+            self.assertNotIn('log_queue', malformed['sessions'][2])
+        self.assertTrue(run(VIEW, DRIVE, queue, queue)['warnings'])
+
     def test_city_buffers(self):
         plan = ('RENDER CELLS session=2 views=4 whole_material_views=1 nodes=9 corners=72 '
                 'back_corners=24 peak_corners=27')

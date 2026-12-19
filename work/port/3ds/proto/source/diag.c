@@ -1,4 +1,5 @@
 #include "diag.h"
+#include "diag_queue.h"
 #include <3ds.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -12,7 +13,9 @@
 
 #define RING_LINES 16
 #define RING_WIDTH 512
-#define RACE_LOG_LINES 64
+#if DIAG_QUEUE_BYTES < 64 * RING_WIDTH
+#error "Race logs must hold at least 64 maximum-length lines"
+#endif
 #define PATH_WIDTH 160
 #define SAMPLE_COUNT 600
 #define HEARTBEAT_MS 5000
@@ -50,10 +53,10 @@ static u8 handlerStack[16384] __attribute__((aligned(8)));
 static Thread raceLogThread;
 static LightEvent raceLogWake;
 static u32 raceLogging;
-static char raceLog[RACE_LOG_LINES][RING_WIDTH];
-static unsigned raceLogRead,raceLogCount,raceLogDropped;
-static bool raceLogStopping,raceLogDrainTimedOut,logIncomplete;
-static _Atomic bool logWriteFailed;
+static DiagQueue raceLog;
+static unsigned raceLogPeak,raceLogDropped;
+static bool raceLogStopping,raceLogDrainTimedOut;
+static _Atomic bool logWriteFailed,logIncomplete;
 
 typedef enum { FAULT_NONE, FAULT_NULLWRITE, FAULT_CRASH, FAULT_ASSERT, FAULT_STALL } DiagFault;
 static const char *const faultNames[]={
@@ -138,22 +141,17 @@ static void raceLogWriter(void *arg)
     for (;;) {
         LightEvent_Wait(&raceLogWake);
         for (;;) {
-            char line[RING_WIDTH];
+            char batch[RING_WIDTH];
             LightLock_Lock(&lock);
-            bool haveLine=raceLogCount!=0;
+            size_t count=diagQueueTake(&raceLog,batch,sizeof batch);
             bool stopping=raceLogStopping;
-            if (haveLine) {
-                strcpy(line,raceLog[raceLogRead]);
-                raceLogRead=(raceLogRead+1)%RACE_LOG_LINES;
-                raceLogCount--;
-            }
             LightLock_Unlock(&lock);
-            if (!haveLine) {
+            if (!count) {
                 flushLog();
                 if (stopping) return;
                 break;
             }
-            writeLogLine(line);
+            if (fwrite(batch,1,count,logFile)!=count) logWriteFailed=true;
         }
     }
 }
@@ -161,11 +159,15 @@ static void finishRaceSamples(void);
 void diagBeginRaceLog(void)
 {
     if (__atomic_load_n(&raceLogging,__ATOMIC_ACQUIRE)) return;
-    raceLogRead=raceLogCount=raceLogDropped=0;
+    raceLog.head=raceLog.used=0;
+    raceLogPeak=raceLogDropped=0;
     raceLogStopping=raceLogDrainTimedOut=false;
     LightEvent_Init(&raceLogWake,RESET_ONESHOT);
+    Thread writer=logFile?threadCreate(raceLogWriter,NULL,16384,0x3f,-2,false):NULL;
+    LightLock_Lock(&lock);
+    raceLogThread=writer;
     __atomic_store_n(&raceLogging,1,__ATOMIC_RELEASE);
-    if (logFile) raceLogThread=threadCreate(raceLogWriter,NULL,16384,0x3f,-2,false);
+    LightLock_Unlock(&lock);
 }
 bool diagEndRaceLog(void)
 {
@@ -187,9 +189,13 @@ bool diagEndRaceLog(void)
             return false;
         }
         threadFree(raceLogThread);
-        raceLogThread=NULL;
     }
+    LightLock_Lock(&lock);
+    raceLogThread=NULL;
     __atomic_store_n(&raceLogging,0,__ATOMIC_RELEASE);
+    LightLock_Unlock(&lock);
+    diagLog("LOG race queue session=%lu peak_bytes=%u capacity_bytes=%u dropped=%u",
+        (unsigned long)__atomic_load_n(&progressSession,__ATOMIC_RELAXED),raceLogPeak,DIAG_QUEUE_BYTES,raceLogDropped);
     if (!available || raceLogDropped || logWriteFailed || raceLogDrainTimedOut) {
         logIncomplete=true;
         diagLog("LOG race output incomplete: writer=%s dropped=%u write_failed=%u drain_timed_out=%u",
@@ -218,15 +224,17 @@ static void logLine(LogFlush mode,const char *fmt,va_list ap)
     vsnprintf(text,sizeof text,fmt,ap);
     snprintf(line,sizeof line,"[%9.1f] %s",sinceStart(),text);
     bool queued=false;
-    bool racing=__atomic_load_n(&raceLogging,__ATOMIC_ACQUIRE)!=0;
     LightLock_Lock(&lock);
     appendRing(line);
-    if (racing) {
-        if (raceLogThread && !raceLogStopping && raceLogCount<RACE_LOG_LINES) {
-            unsigned next=(raceLogRead+raceLogCount)%RACE_LOG_LINES;
-            strcpy(raceLog[next],line);
-            queued=raceLogCount++==0;
-        } else raceLogDropped++;
+    if (__atomic_load_n(&raceLogging,__ATOMIC_ACQUIRE)) {
+        bool empty=raceLog.used==0;
+        if (raceLogThread && !raceLogStopping && diagQueuePush(&raceLog,line)) {
+            queued=empty;
+            if (raceLog.used>raceLogPeak) raceLogPeak=(unsigned)raceLog.used;
+        } else {
+            raceLogDropped++;
+            logIncomplete=true;
+        }
         LightLock_Unlock(&lock);
         if (queued) LightEvent_Signal(&raceLogWake);
         return;

@@ -281,16 +281,42 @@ class WindowTests(LocalTests):
         self.assertEqual(self.request("/show")[0], 400)
         self.assertEqual(self.job.phase, "idle")
 
+    def test_quit_replies_before_ending_the_launcher(self):
+        # The production loop can exit as soon as the handler sets finished.
+        # Record the ordering without relying on the OS thread scheduler.
+        finished_when_replying = []
+        send = launcher.Handler.reply
+
+        def observe(handler, *args):
+            finished_when_replying.append(handler.server.finished.is_set())
+            return send(handler, *args)
+
+        with patch.object(launcher.Handler, "reply", observe):
+            status, body, headers = self.request("/quit")
+        self.assertEqual(finished_when_replying, [False])
+        self.assertEqual(status, 200)
+        self.assertEqual(int(headers["Content-Length"]), len(body))
+        self.assertEqual(json.loads(body)["state"], "idle")
+        self.assertTrue(self.app.finished.wait(5))
+
+    def test_quit_still_closes_if_the_tab_disconnects(self):
+        with patch.object(launcher.Handler, "reply", side_effect=BrokenPipeError) as send:
+            with self.assertRaises((http.client.RemoteDisconnected, ConnectionError)):
+                self.request("/quit")
+            self.assertTrue(self.app.finished.wait(5))
+            send.assert_called_once()
+
     def test_drop_cancel_reset_and_exit(self):
         self.assertEqual(self.request("/prepare", payload=self.args)[0], 200)
         self.assertEqual(self.request("/quit")[0], 400)
+        self.assertFalse(self.app.finished.is_set())
         self.assertEqual(self.request("/chunk", payload=b"di")[0], 400)
         self.assertEqual(self.request("/chunk", payload=b"di", **{"X-Offset": "0"})[0], 200)
         self.assertEqual(json.loads(self.request("/status")[1])["done"], 2)
         self.assertEqual(json.loads(self.request("/cancel")[1])["state"], "cancelled")
         self.assertEqual(json.loads(self.request("/reset")[1])["state"], "idle")
         self.assertEqual(self.request("/quit")[0], 200)
-        self.assertTrue(self.app.finished.is_set())
+        self.assertTrue(self.app.finished.wait(5))
 
 
 if __name__ == "__main__":

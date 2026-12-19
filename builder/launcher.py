@@ -129,7 +129,17 @@ class Handler(BaseHTTPRequestHandler):
                     reveal(session.destination)
                 elif self.path == "/quit":
                     session.check_idle()
-                    srv.finished.set()
+                    # The request runs on a daemon thread. Let it write the
+                    # whole reply before the launcher can exit.
+                    state = session.snapshot()
+                    try:
+                        self.reply(200, state)
+                        self.wfile.flush()
+                    except OSError:
+                        pass  # The tab closed while we were replying.
+                    finally:
+                        srv.finished.set()
+                    return
                 elif self.path != "/status":
                     return self.reply(404, {})
             return self.reply(200, session.snapshot() if not binary else {})

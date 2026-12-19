@@ -5,6 +5,7 @@
 #include "render_car.h"
 #include "car_atlas.h"
 #include "car_rear.h"
+#include "car_shading.h"
 #include "saves_profile.h"
 #include "render_worker.h"
 #include "ai_cardetail.h"
@@ -889,7 +890,14 @@ static bool addPiece(CarBody *v,const DetailCar *d,CarDetailSpan span,const Vehi
 		corners+=b->count;
 	}
 	if (corners!=span.count) return false;   /* the range is whole batches */
-	if (span.count) v->lit[v->litCount++]=vertexSpan(d->mesh.idx,span.first,span.count);
+	if (span.count) {
+		/* Combine adjacent transfers only within a lighting group. Flat parts
+		 * keep their own tint ranges even when they share a single copy. */
+		LightingSpan piece=vertexSpan(d->mesh.idx,span.first,span.count);
+		LightingSpan *last=v->litCount>v->directionalCount ? &v->lit[v->litCount-1] : NULL;
+		if (last && last->first+last->count==piece.first) last->count+=piece.count;
+		else v->lit[v->litCount++]=piece;
+	}
 	v->triangles+=span.count/3;
 	return true;
 }
@@ -1184,7 +1192,11 @@ static const CarBody *bodyOf(unsigned slot,int level)
 
 bool renderCarSetOpponents(bool meshReady,int count)
 {
-	u32 triangles=0;
+	/* Only the New model can run the lighting worker. Without a staging
+	 * buffer, renderCarDrawOpponents tints directly on the main thread. */
+	bool newModel=false;
+	const bool stage=meshReady && count>0 && R_SUCCEEDED(APT_CheckNew3DS(&newModel)) && newModel;
+	u32 triangles=0,colourBytes=0,stagedBytes=0;
 	for (int k=0;meshReady && k<count && k<RACE_CARS_MAX-1;k++) {
 		const CarBody *body=bodyOf((unsigned)k,CAR_DETAIL_FIRST);
 		const CarMesh *mesh=&body->mesh;
@@ -1193,21 +1205,20 @@ bool renderCarSetOpponents(bool meshReady,int count)
 		memcpy(opponentColours[k],mesh->col,mesh->vertices*sizeof(fcol));
 		if (!describeCarBufs(&opponentBufs[k],mesh,opponentColours[k]) ||
 		    R_FAILED(GSPGPU_FlushDataCache(opponentColours[k],mesh->vertices*sizeof(fcol)))) return false;
-		opponentStaging[k]=malloc(mesh->vertices*sizeof(fcol));
+		const u32 bytes=mesh->vertices*sizeof(fcol);
+		opponentStaging[k]=stage ? malloc(bytes) : NULL;
+		colourBytes+=bytes;
+		if (opponentStaging[k]) stagedBytes+=bytes;
 		triangles+=body->triangles;
 	}
 	if (meshReady && count)
-		diagLog("OPPONENT CARS count=%d player_triangles=%lu opponent_triangles=%lu linear_free=%lu",count,
-		        (unsigned long)(own.mesh.corners/3),(unsigned long)triangles,(unsigned long)linearSpaceFree());
+		diagLog("OPPONENT CARS count=%d player_triangles=%lu opponent_triangles=%lu linear_free=%lu "
+		        "colour_bytes=%lu staged_bytes=%lu",count,(unsigned long)(own.mesh.corners/3),
+		        (unsigned long)triangles,(unsigned long)linearSpaceFree(),(unsigned long)colourBytes,(unsigned long)stagedBytes);
 	return true;
 }
 
 /* ------------------------------------------------------------------ poses, lighting and boxes */
-
-static inline u8 quantizeVehicleLight(float intensity)
-{
-	return (u8)lroundf(255*fminf(1.0f,fmaxf(0.0f,intensity)));
-}
 
 /* Scene world light, global 0x8c1147b4. Reset to (1,1,1) at 0x8c03b3fc and never written by the chase camera 0x8c0780b4, so it
  * is constant in a race (lanes/r2-lighting/README.md, receipts/setter-oracle.json). Only the showroom/menu car cameras (0x8c0b018c
@@ -1231,23 +1242,27 @@ static bool prepareVehicleLighting(const CarBody *b,float yaw,const float *posed
 	}
 	float table[256];
 	if (!lightingBuild(b->lighting.directions,object,lightWorld(),table)) return false;
-	for (unsigned i=0;i<256;i++) values[i]=quantizeVehicleLight(table[i]);
+	for (unsigned i=0;i<256;i++) values[i]=carLightByte(table[i]);
 	values[256]=255;
 	side[0]=table[136];side[1]=table[8];   /* left and right wheels, 0x8c038086 */
 	return true;
+}
+
+static inline void applyPalette(fcol *colours,const u16 *light,const u8 rgba[][4],LightingSpan span)
+{
+	_Static_assert(sizeof(fcol)==4,"GPU car colour layout");
+	for (u32 i=span.first;i<span.first+span.count;i++)
+		memcpy(colours+i,rgba[light[i]],sizeof *colours);
 }
 
 /* face is the road colour under the car (car+0x3d0, qa/evidence/E9b-ground-colour.md); white without it. */
 static void writeVehicleLighting(const CarMesh *mesh,const u8 values[VEHICLE_LIGHT_VALUES],
                                  u32 face,fcol *colours,bool *commandListOnly)
 {
-	u8 rgb[VEHICLE_LIGHT_VALUES][3];
+	u8 rgba[VEHICLE_LIGHT_VALUES][4];
 	if (!mesh->light) return;
-	lightingTint(face,values,rgb);
-	for (u32 i=0;i<mesh->vertices;i++) {
-		const u8 *c=rgb[mesh->light[i]];
-		colours[i]=(fcol){c[0],c[1],c[2],255};
-	}
+	lightingTint(face,values,rgba);
+	applyPalette(colours,mesh->light,rgba,(LightingSpan){0,mesh->vertices});
 	flushRenderRange(commandListOnly,colours,mesh->vertices*sizeof(fcol));
 }
 
@@ -1255,14 +1270,11 @@ static void writeVehicleLighting(const CarMesh *mesh,const u8 values[VEHICLE_LIG
  * (qa/evidence/E9b-ground-colour.md). */
 static void tintCar(const CarBody *b,const CarFrameDraw *draw,u32 face,fcol *colours)
 {
-	u8 rgb[VEHICLE_LIGHT_VALUES][3];
+	u8 rgba[VEHICLE_LIGHT_VALUES][4];
 	if (!b->mesh.light) return;
-	lightingTint(face,draw->lighting,rgb);
+	lightingTint(face,draw->lighting,rgba);
 	for (unsigned s=0;s<b->directionalCount;s++)
-		for (u32 i=b->lit[s].first;i<b->lit[s].first+b->lit[s].count;i++) {
-			const u8 *c=rgb[b->mesh.light[i]];
-			colours[i]=(fcol){c[0],c[1],c[2],255};
-		}
+		applyPalette(colours,b->mesh.light,rgba,b->lit[s]);
 	lightingCarParts(b->mesh.vertices,face,draw->wheelSide,draw->record,b->partVertices,b->plateVertices,
 	                 b->plateNight,(u8 (*)[4])colours);
 }
@@ -1458,7 +1470,7 @@ static void drawReflection(RenderState *rs,const C3D_Tex *environment,fuv *uvOut
 	const float x[3]={right[0],-right[1],right[2]},z[3]={forward[0],-forward[1],forward[2]};
 	for (u32 i=first;i<first+count;i++) {
 		float uv[2];reflectionUv(normals->xyz+3*i,x,z,phase[0],phase[1],uv);
-		uvOut[i]=(fuv){(s16)lroundf(uv[0]*4096),(s16)lroundf((1-uv[1])*4096)};
+		uvOut[i]=(fuv){carReflectionCoord(uv[0]),carReflectionCoord(1-uv[1])};
 	}
 	flushRenderRange(commandListOnly,uvOut+first,count*sizeof(fuv));
 	C3D_SetBufInfo(buffers);
@@ -1531,9 +1543,9 @@ static void drawBodyHighlight(RenderState *rs,const float object[16],C3D_FVec ey
 		u32 corner=group.first;
 		for (;corner<group.first+group.count;corner++) {
 			float output[3];reflectionHighlightVertex(basis,highlightNormals.xyz+3*corner,output);
-			highlightMesh.uv[corner]=(fuv){(s16)lroundf(output[1]*4096),(s16)lroundf((1-output[2])*4096)};
+			highlightMesh.uv[corner]=(fuv){carReflectionCoord(output[1]),carReflectionCoord(1-output[2])};
 			/* Clamp intensity before multiplying RGB, with independent face alpha. */
-			float intensity=fminf(1.0f,fmaxf(0.0f,output[0]));
+			float intensity=carLightUnit(output[0]);
 			float rgb=strength*intensity;highlightColours[corner]=(HighlightColour){rgb,rgb,rgb,255};
 		}
 		prepared+=corner-group.first;

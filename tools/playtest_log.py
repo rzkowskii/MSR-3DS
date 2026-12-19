@@ -4,12 +4,12 @@
     python3 -IB tools/playtest_log.py /path/to/local/logs [--json]
 
 ROAD PACE counts intervals between consecutive driving submissions. The rate
-is an estimate based on the 59.83 Hz top display.
+is derived from the 59.83 Hz top display. It is not a scan-out measurement.
 Only complete windows with one sampled view are grouped by camera. Changes
 within a window cannot be apportioned from its histogram. Paired command
 and GPU times describe work submitted for one frame. Time above the budget
-and missed display intervals are separate measurements. Keep logs and the
-resulting reports private.
+and missed display intervals are separate measurements. The whole-session
+and finish-line checks remain in check_console_log.py.
 """
 import argparse
 from bisect import bisect_right
@@ -278,6 +278,65 @@ def view_breakdown(session, model):
     session['by_view'] = [dict(zip(fields, key), **rate_summary(rows, model)) for key, rows in groups.items()]
 
 
+class QuickRaceFinish:
+    """Recognise an unscored Quick Race only from the same live race and its results."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.rivals = self.session = 0
+        self.running = False
+        self.crossing = self.place = self.result = None
+
+    def feed(self, line):
+        if line.startswith(('PHASE load-manifest', 'PHASE frontend', 'FRONTEND launch ', 'SESSION PERF ',
+                            'MSR 3DS build ', 'SUMMARY ', 'QUICK RACE hour=')):
+            self.reset()
+            m = re.fullmatch(r'QUICK RACE hour=\d+ rain=\d+ fog=\d+ opps=([1-5]) demo=0', line)
+            if m:
+                self.rivals = int(m[1])
+        if not self.rivals:
+            return
+        if line.startswith('HANDLING setup '):
+            m = re.match(r'HANDLING setup session=([1-9]\d{0,9}) circuit=.+? race=-1 ', line)
+            self.session = int(m[1]) if m else 0
+            self.running = False
+        if line.startswith(('PHASE ', 'HANDLING setup ', 'RACEORDER restart ', 'EVENT RESULT ')):
+            self.crossing = self.place = self.result = None
+            if not line.startswith('RACEORDER restart '):
+                self.running = line == 'PHASE run' and bool(self.session)
+        if not self.running:
+            return
+        if line.startswith('OPPONENT SNAPSHOT '):
+            self.crossing = self.place = self.result = None
+            m = re.fullmatch(r'OPPONENT SNAPSHOT session=(\d{1,10}) attempt=([1-9]\d{0,9}) race=-1 stage=1 stages=1 '
+                             r'reason=finish gate_clock_ms=(\d{1,10}) player_finish_ms=(\d{1,10}) '
+                             r'admitted=([1-5]) gates_mapped=1 rows=([1-5])', line)
+            if (m and int(m[1]) == self.session and int(m[5]) == int(m[6]) == self.rivals
+                    and 0 < int(m[4]) <= int(m[3]) <= 2**31 - 1):
+                self.crossing = dict(session=self.session, attempt=int(m[2]), finish_ms=int(m[4]), cars=self.rivals + 1)
+        elif self.crossing and line.startswith('OPPONENTS places '):
+            m = re.fullmatch(r'OPPONENTS places \(car 0 = player\)=([1-6](?:,[1-6]){1,5}) player_finished=1', line)
+            self.place = self.player_place(m)
+            self.result = None
+        elif self.crossing and line.startswith('OPPONENTS result '):
+            # Other cars can swap places during the results hold.
+            m = re.fullmatch(r'OPPONENTS result places=([1-6](?:,[1-6]){1,5}) held_ms=\d+ pair_contacts=\d+', line)
+            self.result = self.player_place(m) if self.place else None
+        elif line.startswith('KUDOS result '):
+            self.running = False
+            if (self.crossing and self.place and self.place == self.result
+                    and re.match(r'KUDOS result race=-1 abandoned=0 finalized=1 scored=0 outcome=-1(?: |$)', line)):
+                return dict(self.crossing, place=self.place)
+
+    def player_place(self, match):
+        if match:
+            slots = [int(s) for s in match[1].split(',')]
+            if sorted(slots) == list(range(1, self.rivals + 2)):
+                return slots[0]
+
+
 def summarise(lines, *, first_line=1):
     report = dict(build=None, model=None, exit=None, sessions={}, warnings=[])
     models = set()
@@ -290,9 +349,13 @@ def summarise(lines, *, first_line=1):
         return report['sessions'].setdefault(n, dict(views=[], windows=[]))
     pending = None
     active = simulation = None
+    quick = QuickRaceFinish()
     report['frame_hitches'] = []
     for lineno, raw in enumerate(lines, first_line):
         line = re.sub(r'^\s*\[\s*[\d.]+\]\s+', '', raw.strip())
+        finish = quick.feed(line)
+        if finish:
+            session(finish['session'])['quick_finish'] = finish
         if line.startswith('PERF frames='):
             context = render_sample(line)
             if context and pending is not None and pending['intervals'] <= context['frames']:
@@ -369,7 +432,7 @@ def summarise(lines, *, first_line=1):
             except (KeyError, ValueError) as exc:
                 report['warnings'].append(f'line {lineno} invalid audio sample ({exc})')
         elif line.startswith(('ROAD VIEW ', 'ROAD MARK ', 'ROAD PACE ', 'SESSION PERF ', 'ARCHIVE LOAD ', 'GRID MOTION ',
-                              'RENDER CELLS session=', 'RENDER INDEX session=')):
+                              'RENDER CELLS session=', 'RENDER INDEX session=', 'LOG race queue ')):
             try:
                 fields = parse_fields(line)
                 sid = number(fields, 'session')
@@ -421,6 +484,14 @@ def summarise(lines, *, first_line=1):
                     if not cache:
                         raise ValueError('empty index counts')
                     session(sid)['city_indices'] = cache
+                elif line.startswith('LOG race queue '):
+                    q = {k: number(fields, k) for k in ('peak_bytes', 'capacity_bytes', 'dropped')}
+                    if (not 0 < q['capacity_bytes'] <= 2**32 - 1 or q['peak_bytes'] > q['capacity_bytes']
+                            or q['dropped'] >= 2**32 or 'log_queue' in session(sid)):
+                        raise ValueError('invalid or repeated race log statistics')
+                    session(sid)['log_queue'] = q
+                    if q['dropped']:
+                        report['warnings'].append(f"session {sid} recorder dropped {q['dropped']} lines")
                 elif line.startswith('GRID MOTION '):
                     m = motion_sample(fields)
                     session(sid)['motion'] = m
@@ -529,6 +600,13 @@ def describe(name, report):
         if r.get('demo'):
             label = 'Watch Demo  ' + label
         print(f"  Session {sid}  {label}  {r.get('outcome', 'unfinished')}")
+        if 'quick_finish' in r:
+            finish = r['quick_finish']
+            print(f"    Quick Race finished  place {finish['place']} of {finish['cars']}  "
+                  f"{finish['finish_ms'] / 1000:.3f} s  attempt {finish['attempt']}")
+        if 'log_queue' in r:
+            q = r['log_queue']
+            print(f"    Recorder peak {q['peak_bytes']} of {q['capacity_bytes']} bytes  {q['dropped']} lines dropped")
         if 'archive' in r:
             a = r['archive']
             source = 'Archive' if 'vpak' not in a else (f"VPAK{a['vpak']}" if a['vpak'] else 'Loose pack')

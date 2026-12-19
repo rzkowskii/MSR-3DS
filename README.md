@@ -137,12 +137,13 @@ On New models you can also use **ZR / ZL** for the pedals and the **C Stick** to
   <img src="media/rain.png" width="45%" alt="A wet midnight start in San Francisco with brake lamps and shadows">
 </p>
 
-- **Disc Builder** · Parallel builds on Windows can now share city textures even while another circuit is reading them. If a build stops, open **Build details** to see the original conversion error.
+- **Disc Builder** · Parallel builds on Windows can now share city textures even while another circuit is reading them. If a build stops, open **Build details** to see the original conversion error. When you choose **Quit**, the builder sends its final reply before closing the local server.
 - **Handheld settings** · In **Options → Settings**, press **Y** for **3DS setup**. Pick **400 Fast** or **800 Sharp** where available, choose the Circle Pad dead zone and adjust pedal response. Move the pad to try the live steering bar. **START** applies changes for this session. **Y** saves them to the SD card. **X** previews the defaults and **B** cancels. The two settings slots are separate from career saves.
 - **Night driving** · Keep **Original** lighting or choose **+** or **++** to brighten dark roads. Use the night button on the race dashboard to compare levels. Road shadows and tyre marks now darken only covered pixels, and tyre smoke fades at the edges. This targets the white rectangle reported beneath the car.
-- **Race performance** · The renderer reuses unchanged city geometry, starts rear-view visibility work earlier, sends fewer changed indices to the GPU and batches car parts and track effects. The touch screen updates less often than the race display. Original models target 30 fps. New models switch between 30 and 60 fps as the workload changes.
+- **Race performance** · The renderer reuses unchanged city geometry and starts rear-view work earlier. It combines car parts, track effects and adjacent updates to rival paint colours. The touch screen refreshes less often than the race display.
+- **Original 3DS and 2DS** · The game now lights rivals directly in their display buffers, saving a second copy on every frame. These systems target 30 fps. New models keep a separate lighting worker and switch between 30 and 60 fps as the workload changes.
 - **More to drive** · Full builds add detailed Quick Race rivals and two offline modes under **Internet**. Choose **Speed Challenge** to borrow a car and set a best lap without affecting career mileage or Kudos. Once you own a car, **Create Time Trial** saves a challenge for **Time Trials**. Both builds support open-ended Time Attack sessions by day and night.
-- **Local diagnostics** · Recording starts automatically. The **Mark** button saves a short report without leaving the race.
+- **Local diagnostics** · Recording starts automatically. The **Mark** button saves a short report without leaving the race. Short messages now share the same 32 KiB of memory more efficiently when the SD card is busy.
 
 ### Record a problem on a handheld
 
@@ -164,13 +165,15 @@ From the extracted builder folder, run the [offline log reader](tools/playtest_l
 python3 -I -B tools/playtest_log.py "path/to/copied/logs"
 ```
 
-You can also pass an individual `msr.log` file or add `--json`. Look for your **Mark**, the camera in use and the longest gap between frames. The reader estimates FPS from display intervals while driving. It flags incomplete sessions and separates time spent submitting commands from GPU work. Keep the output private.
+You can also pass an individual `msr.log` file or add `--json`. Look for your **Mark**, the camera in use and the longest gap between frames. The reader estimates FPS from display intervals while driving. It flags incomplete sessions and separates time spent submitting commands from GPU work. For an unscored Quick Race with rivals, the reader shows your place and time when the finish crossing and final standings agree. A log that ends in sleep can still show a finish, but cannot confirm a clean exit.
+
+**Recorder peak** shows how much of the 32 KiB log buffer the race used. If the reader reports dropped lines, treat that recording as incomplete. Earlier builds omit this measurement. Keep the output private.
 
 ### Test status
 
 | Tested | Result |
 | --- | --- |
-| Builder | All 68 tests passed on Apple silicon with Python 3.11, 3.13 and 3.15, and on Linux x64 with Python 3.13. Windows x64 under Wine passed 64 tests and skipped four that require POSIX tools or symbolic links |
+| Builder | All 70 tests passed on Apple silicon with Python 3.11, 3.13 and 3.15, and on Linux x64 with Python 3.13. Windows x64 under Wine passed 66 tests and skipped four that require POSIX tools or symbolic links |
 | Double-click launchers | The macOS `.command`, Windows `.cmd` under Wine and Linux `.desktop` via GIO opened the local builder from paths with spaces |
 | Starter conversion | The macOS drag-and-drop build from a multi-track BIN set matched the ISO builds on Linux x64 and Windows x64 under Wine. All 637 asset checksums agreed across the three builds with the same time zone |
 | Cancellation and retry | A test client cancelled an ISO transfer and retried it in the Linux x64 and Windows x64 launchers. Both produced a Starter `.3ds` and SD folder. All 637 asset checksums matched. The Windows test used three workers under Wine |
@@ -180,6 +183,8 @@ You can also pass an individual `msr.log` file or add `--json`. Look for your **
 | SD folder in Azahar | Six-car midnight race in heavy rain on both hardware profiles. The original-model profile used two display refreshes per frame. Both report buttons wrote to the virtual SD card |
 | Night lighting | In a six-car midnight race on Pacific 01, both Azahar profiles saved five reports and the road brightened at each level. No white rectangle appeared under the car in 32 stationary frames. A separate driving test on the host confirmed that shadows and tyre marks only darkened pixels and daytime images were unchanged |
 | Host driving tests | Six-car starts passed on all 253 Full routes at night in heavy rain and all eight Starter routes by day. Both original and New profiles stayed within the modelled memory limits |
+| Rival lighting | Across 36 paired six-car starts in nine districts, all 216 sampled frames matched pixel for pixel. The original profile eliminated the extra colour copies. The New profile made 83% fewer calls to copy those colours in the host test. |
+| Race recorder | With the writer paused during an 80-line burst, the previous build dropped 16 lines. The new build saved all 80. In a separate overflow test, the recorder marked the run incomplete and reported the loss. |
 | Renderer comparison | A host test across all 253 circuits by day and night measured 59.8% fewer bytes submitted for cache flushing in the main and rear-view city index buffers. Drawn geometry matched. |
 
 An earlier build was play-tested on a New 2DS XL. **Sustained 60 fps on New hardware, 30 fps on original hardware and the shadow fix on a physical console still need confirmation.** The public build uses the port’s menus. Multiplayer is unavailable. Matching the remaining single-player events and original menus is ongoing.

@@ -55,12 +55,18 @@ bool lightingLoad(VehicleLighting *lighting,const char *path,uint32_t expectedCo
     for (unsigned i=0;i<256;i++) lightingDirection(i,lighting->directions[i]);
     return true;
 }
-void lightingTint(uint32_t face,const uint8_t values[257],uint8_t rgb[257][3])
+void lightingTint(uint32_t face,const uint8_t values[257],uint8_t rgba[257][4])
 {
-    unsigned channel[3]={(face>>16)&255,(face>>8)&255,face&255};
-    for (unsigned i=0;i<256;i++)
-        for (unsigned c=0;c<3;c++) rgb[i][c]=(uint8_t)((channel[c]*values[i]+127)/255);
-    for (unsigned c=0;c<3;c++) rgb[256][c]=values[256];
+    const unsigned r=(face>>16)&255,g=(face>>8)&255,b=face&255;
+    for (unsigned i=0;i<256;i++) {
+        const unsigned v=values[i];
+        rgba[i][0]=(uint8_t)((r*v+127)/255);
+        rgba[i][1]=(uint8_t)((g*v+127)/255);
+        rgba[i][2]=(uint8_t)((b*v+127)/255);
+        rgba[i][3]=255;
+    }
+    rgba[256][0]=rgba[256][1]=rgba[256][2]=values[256];
+    rgba[256][3]=255;
 }
 uint32_t lightingWheelFace(uint32_t face,float side)
 {

@@ -10,9 +10,10 @@ bool lightingBuild(const float directions[256][3],const float transform[16],cons
 bool lightingLoad(VehicleLighting *lighting,const char *path,uint32_t expectedCorners);
 void lightingFree(VehicleLighting *lighting);
 /* The original draws a car model in the PVR's intensity mode: the face colour is car+0x3d0, the mean ground colour under the wheels
- * (0xAARRGGBB, 0x8c037b84 -> 0x8c0dcb90), and each vertex carries the intensity of lightingBuild. rgb[i] = face * values[i] for the
+ * (0xAARRGGBB, 0x8c037b84 -> 0x8c0dcb90), and each vertex carries the intensity of lightingBuild. The RGB channels equal face * values[i] for the
  * lit ids 0..255; id 256 (unlit) is left grey values[256]. The rounding of the product is the PVR's and was not measured. */
-void lightingTint(uint32_t face,const uint8_t values[257],uint8_t rgb[257][3]);
+/* Expand to the GPU's RGBA order here so the vertex loop can copy a whole colour. */
+void lightingTint(uint32_t face,const uint8_t values[257],uint8_t rgba[257][4]);
 /* Face colour of wheel k (0x8c03811e..0x8c03817e): every byte of the car colour times one side's light, truncated. side = table[8] of
  * lightingBuild for the right wheels (k 1, 3), table[136] for the left (k 0, 2). */
 uint32_t lightingWheelFace(uint32_t face,float side);
