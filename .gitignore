@@ -8,11 +8,22 @@
 *.vpak
 *.dat
 *.sav
+*.vms
+*.VMS
 *.log
+msr.running
+msr-report-*.txt
+msr-crash.txt
+msr-stall.txt
+PACK.txt
+PACK-SHA256.txt
 *.elf
 *.map
 *.o
 *.d
+*.3ds
+*.cci
+*.cia
 *.3dsx
 *.smdh
 !bin/msr3ds.3dsx
@@ -21,7 +32,14 @@
 __pycache__/
 *.py[cod]
 .msr-work-*/
+.msr-input-*/
+.msr-build-*/
+/local-bin/
+*.program
+!bin/msr3ds.program
 MSR-3DS/
+MSR-3DS\ (*)/
+3DSSET*.CFG
 /3ds/
 /work/files/
 /work/manifest.json

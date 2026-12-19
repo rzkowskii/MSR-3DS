@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "effects_draw.h"
+#include "render_vram.h"
 #include "effects_rain.h"
 #include "effects_smoke.h"
 #include "effects_sparks.h"
@@ -42,9 +43,23 @@ bool effectsParticlesLoad(const char *packRoot, bool night)
     smokeLoaded = loadOne(&smokeTexture[0], packRoot, "smoke.tex") &&
                   loadOne(&smokeTexture[1], packRoot, "smoke2.tex") &&
                   loadOne(&smokeTexture[2], packRoot, "smoke3.tex");
+    for (unsigned i = 0; smokeLoaded && i < 3; i++) {
+        smokeTexture[i].trace = FX_SMOKE;
+        C3D_Tex *tex = &smokeTexture[i].tex;
+        if (tex->fmt != GPU_RGB565) continue;
+        for (unsigned level = 0; level <= tex->maxLevel; level++)
+            smokeFeather565(C3D_Tex2DGetImagePtr(tex, (int)level, NULL), tex->width >> level, tex->height >> level);
+        C3D_TexFlush(tex);
+    }
     rainLoaded = loadOne(&rainTexture, packRoot, "raindrop.tex");
     effectsParticlesReset();
     return smokeLoaded || rainLoaded;
+}
+
+void effectsParticlesPlaceVram(void)
+{
+    for (unsigned i = 0; smokeLoaded && i < 3; i++) renderVramPlace(&smokeTexture[i].tex);
+    if (rainLoaded) renderVramPlace(&rainTexture.tex);
 }
 
 void effectsParticlesUnload(void)

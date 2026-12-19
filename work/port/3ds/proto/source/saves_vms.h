@@ -24,7 +24,8 @@
 
 #define SAVES_VMS_HEADER     0x80u
 #define SAVES_VMS_ICON_BYTES 0x200u
-#define SAVES_VMS_ICONS      1u   /* port choice; MSR's own icon count is UNKNOWN #1 */
+#define SAVES_VMS_ICONS      1u   /* MSRSINGL.SAV, qa/evidence/VMU-single-player.md */
+#define SAVES_VMS_ART_BYTES  (32u + SAVES_VMS_ICON_BYTES)
 #define SAVES_VMS_FILE_BYTES (SAVES_VMS_HEADER + SAVES_VMS_ICONS * SAVES_VMS_ICON_BYTES + SAVES_DATA_SIZE)
 
 #define SAVES_SETTINGS_VERSION 1u
@@ -86,6 +87,10 @@ uint64_t savesCarCatalogId(const SavesSettings *s);
 bool savesBindCarCatalog(SavesSettings *s, uint64_t id);
 bool savesCanReplaceCarCatalog(const SavesSettings *previous, const SavesSettings *next);
 
+/* Set once at boot before using the save store. Copies the palette and icon.
+ * NULL or invalid art selects the previous blank-icon format. */
+bool savesVmsSetIcon(const uint8_t *art, size_t len);
+
 /* Build the VMS image (SAVES_VMS_FILE_BYTES) for a prepared profile. */
 size_t savesVmsBuild(const SavesProfile *p, uint8_t *out, size_t cap);
 
@@ -100,7 +105,7 @@ SavesParseStatus savesVmsParse(const uint8_t *buf, size_t len, SavesProfile *out
 /* Full 3DS file = VMS image + trailer. Use SAVES_FILE_MAX_BYTES for capacity. */
 size_t savesFileBuild(const SavesProfile *p, const SavesSettings *s, uint8_t *out, size_t cap);
 /* strict: requires the trailer (files the port wrote); otherwise a bare VMS
- * image is accepted and *s gets defaults. */
+ * image is accepted and *s gets the original settings overlaid on port defaults. */
 SavesParseStatus savesFileParse(const uint8_t *buf, size_t len, bool strict, SavesProfile *p, SavesSettings *s);
 
 #endif

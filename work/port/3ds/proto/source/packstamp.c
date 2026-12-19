@@ -280,7 +280,17 @@ PackResult packCheckWithProgress(const char *root, unsigned required, int verify
 	if (r == PACK_OK && !packContinue(&progress)) r = fail(st, PACK_ERR_CANCELLED, "PACK.txt");
 #ifdef __3DS__
 	PackDirectory *index = NULL;
-	if (r == PACK_OK && !fullVerify && !strncmp(root, "sdmc:/", 6)) {
+	/* The FAT directory scan cannot verify virtual files under an archive.
+	 * Always check their listed sizes and requested CRCs via the mount. */
+#ifdef MSR_ROMFS
+	/* A directory listing of the writable SD cannot validate the image. */
+	const bool archived = true;
+#elif defined(MSR_VFS_H)
+	const bool archived = vfs_file_runs(f) != 0;
+#else
+	const bool archived = false;
+#endif
+	if (r == PACK_OK && !fullVerify && !archived && !strncmp(root, "sdmc:/", 6)) {
 		index = calloc(1, sizeof *index);
 		if (index && R_FAILED(FSUSER_OpenArchive(&index->archive, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, "")))) {
 			free(index);

@@ -1,6 +1,7 @@
 /* camera_3ds.c: see camera_3ds.h. Compiled only for the 3DS build. */
 #ifdef __3DS__
 #include "camera_3ds.h"
+#include "render_lens.h"
 #include "camera_race.h"
 #include "camera_flyby.h"
 #include "camera_tv.h"
@@ -322,35 +323,40 @@ void camMirrorOpen(bool allowed, int uProjection, int uModelView, int uUvScale)
 	diagLog("MIRROR on target=128x32 screen=%dx%d top=%d", MIRROR_W, MIRROR_H, MIRROR_TOP);
 }
 
-void camMirrorDraw(bool shown, const CamObj *cam, float drop, u32 clearColour, CamMirrorWorld world, void *user)
+void camMirrorPrepare(CamMirrorView *out, const CamObj *cam, float drop)
 {
-	mirror.drawn = false;
-	if (!mirror.target || !shown) return;
-	C3D_RenderTargetClear(mirror.target, C3D_CLEAR_ALL, clearColour, 0);
-	if (!C3D_FrameDrawOn(mirror.target)) return;
 	float e[3], a[3];
 	camRaceMirrorPose(cam, drop, e, a);
-	C3D_FVec eye = FVec3_New(e[0], e[1], e[2]), at = FVec3_New(a[0], a[1], a[2]), up = FVec3_New(0.0f, 1.0f, 0.0f);
-	eye.w = at.w = 1.0f;
-	C3D_Mtx view, lens, sky;
-	Mtx_LookAt(&view, eye, at, up, false);
+	out->eye = FVec3_New(e[0], e[1], e[2]);
+	out->at = FVec3_New(a[0], a[1], a[2]);
+	out->eye.w = out->at.w = 1.0f;
+	Mtx_LookAt(&out->view, out->eye, out->at, FVec3_New(0.0f, 1.0f, 0.0f), false);
 	const float fov = 2.0f * atanf(CAM_MIRROR_TAN_Y);
-	Mtx_Persp(&lens, fov, CAM_MIRROR_ASPECT, 0.5f, 900.0f, false);
-	Mtx_Persp(&sky, fov, CAM_MIRROR_ASPECT, 0.5f, 10000.0f, false);
-	world(&view, &lens, &sky, eye, at, user);
+	Mtx_Persp(&out->lens, fov, CAM_MIRROR_ASPECT, 0.5f, 900.0f, false);
+	Mtx_Persp(&out->sky, fov, CAM_MIRROR_ASPECT, 0.5f, 10000.0f, false);
+}
+
+void camMirrorDraw(const CamMirrorView *cam, u32 clearColour, bool flushRanges, CamMirrorWorld world, void *user)
+{
+	mirror.drawn = false;
+	if (!mirror.target || !cam) return;
+	C3D_RenderTargetClear(mirror.target, C3D_CLEAR_ALL, clearColour, 0);
+	if (!C3D_FrameDrawOn(mirror.target)) return;
+	world(&cam->view, &cam->lens, &cam->sky, cam->eye, user);
 	/* The picture is sampled later in this frame. */
-	C3D_FrameSplit(0);
+	C3D_FrameSplit(flushRanges ? GX_CMDLIST_FLUSH : 0);
 	mirror.drawn = true;
 	if (!mirror.logged) {
 		mirror.logged = true;
-		diagLog("MIRROR drawn eye=(%.2f,%.2f,%.2f) target=(%.2f,%.2f,%.2f)", e[0], e[1], e[2], a[0], a[1], a[2]);
+		diagLog("MIRROR drawn eye=(%.2f,%.2f,%.2f) target=(%.2f,%.2f,%.2f)",
+		        cam->eye.x, cam->eye.y, cam->eye.z, cam->at.x, cam->at.y, cam->at.z);
 	}
 }
 
-void camMirrorDepthClear(void)
+void camMirrorDepthClear(bool flushRanges)
 {
 	if (!mirror.target) return;
-	C3D_FrameSplit(0);
+	C3D_FrameSplit(flushRanges ? GX_CMDLIST_FLUSH : 0);
 	C3D_RenderTargetClear(mirror.target, C3D_CLEAR_DEPTH, 0, 0);
 	C3D_FrameDrawOn(mirror.target);
 }
@@ -361,8 +367,8 @@ void camMirrorShow(void)
 	C3D_Mtx screen, identity;
 	Mtx_OrthoTilt(&screen, 0.0f, 400.0f, 0.0f, 240.0f, 0.0f, 1.0f, true);
 	Mtx_Identity(&identity);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, mirror.uProjection, &screen);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, mirror.uModelView, &identity);
+	renderSetProjection(mirror.uProjection, &screen);
+	renderSetModelView(mirror.uModelView, &identity);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, mirror.uUvScale, 1.0f, 1.0f, 1.0f, 1.0f);
 	C3D_BufInfo buffers;
 	BufInfo_Init(&buffers);

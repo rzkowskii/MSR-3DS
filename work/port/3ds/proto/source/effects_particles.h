@@ -12,6 +12,7 @@
 
 /* packRoot is the pack's top folder, ending in '/'. Made by tools/effects_particles_pack.py. */
 bool effectsParticlesLoad(const char *packRoot, bool night);
+void effectsParticlesPlaceVram(void);
 void effectsParticlesUnload(void);
 void effectsParticlesReset(void); /* race start and restart */
 /* Tyre smoke setting (game+0x3324, 0x8c04ebfe): when false, existing particles age out without spawning new wheel smoke. */

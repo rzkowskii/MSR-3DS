@@ -11,7 +11,7 @@
 #define MENUS_PACK_MAX_BYTES (4u << 20)
 #define MENUS_MAX_LABELS   96
 #define MENUS_MAX_TEXTS    160
-#define MENUS_MAX_VARS     32
+#define MENUS_MAX_VARS     40
 #define MENUS_MAX_MODES    9
 #define MENUS_MAX_CHAPTERS 25    /* qa/FRONTEND-SAVE.md 3.1: 24 CHAPTERnn + FINAL_CHAPTER */
 #define MENUS_MAX_EVENTS   585   /* 0x249 static race records */
@@ -26,6 +26,15 @@
 #define MENUS_MAX_CHEATS   16    /* the original registers 8 (0x8c05f7d4) */
 #define MENUS_BONUS_TEXT   32
 #define MENUS_MAX_RIVALS   5
+#define MENUS_DEMO_CARS    6
+#define MENUS_SPEED_EVENTS 3
+#define MENUS_SPEED_CARS   2
+#define MENUS_DEMO_BYTES   8192u
+
+/* Optional top-screen thumbnails. The byte pairs share the dashboard's orientation. */
+#define MENUS_MAP_POINTS 64
+#define MENUS_MAP_BYTES (8 + MENUS_MAX_CIRCUITS * (16 + 3 + 2 * MENUS_MAP_POINTS))
+typedef struct { const uint8_t *xy; uint16_t metres; uint8_t count; } MenusMap;
 
 /* Circuit pack flags (K rows). */
 #define MENUS_PACK_BUILDS    1u  /* qa/route-pack-drive-receipt.json build_rc == 0 */
@@ -41,6 +50,7 @@ typedef struct {
 	int index, chapter, mode, laps;
 	int catalogLaps;                /* E field 5: the word existing saves are bound to (menusPackCatalogId) */
 	bool hasThreshold;
+	bool scannedTime;               /* Time supplied separately, old catalog field is -1 */
 	float threshold;
 	int32_t timeMs;                 /* -1 when the section has no Time key */
 	int circuitCount;
@@ -65,6 +75,11 @@ typedef struct {
 typedef struct { const char *circuit; int race; bool starter; bool hasGmt; int gmt; } MenusRoute;
 typedef struct { const char *name, *circuit; int timeoutSec; } MenusDemo;
 typedef struct {
+	int count, viewedCar, multiplayer;
+	int car[MENUS_DEMO_CARS], paint[MENUS_DEMO_CARS];
+	char plate[MENUS_DEMO_CARS][16];
+} MenusDemoGrid;
+typedef struct {
 	const char *slug, *label, *carId, *paintSlot, *renderModel;
 	bool sharedCircuit;
 } MenusVehicle;
@@ -83,6 +98,8 @@ typedef struct {
 
 typedef struct {
 	char *buf;
+	uint8_t *mapData;
+	MenusMap maps[MENUS_MAX_CIRCUITS];
 	size_t size;
 	int labelCount, textCount, varCount, chapterCount, eventCount, circuitCount, demoCount;
 	int vehicleCount;
@@ -98,8 +115,16 @@ typedef struct {
 	MenusEvent events[MENUS_MAX_EVENTS];
 	MenusCircuit circuits[MENUS_MAX_CIRCUITS];
 	int routeCount;
+	/* Offline trial metadata. area and route are the file's indices in LOCATIONS and ROUTES,
+	 * not the order in which the installed circuit browser happens to list them. */
+	int trialAreaCount;
+	MenusVehicle trialRoot;  /* the one installed variant that has no shared G row */
+	uint8_t trialArea[MENUS_MAX_CIRCUITS], trialRoute[MENUS_MAX_CIRCUITS];
+	struct { int race, split; } speedEvent[MENUS_SPEED_EVENTS];
+	struct { int car; const char *paint, *plate; } speedCar[MENUS_SPEED_CARS];
 	MenusRoute routes[MENUS_MAX_CIRCUITS];  /* All appended slots, including uninstalled circuits. */
 	MenusDemo demos[MENUS_MAX_DEMOS];
+	MenusDemoGrid demoGrids[MENUS_MAX_DEMOS];  /* optional demo_grid.txt, independent of the garage */
 	/* [BONUS], [OPEN CIRCUITS] and the cheat names; all empty in older packs. */
 	int bonusCount, openCount, cheatCount;
 	MenusBonus bonuses[MENUS_MAX_BONUSES];
@@ -113,6 +138,10 @@ bool menusPackParse(MenusPack *pack, const void *data, size_t size);
 /* Like menusPackParse, taking ownership of a malloc buffer of at least size + 1 bytes.
  * The parser edits the buffer and frees it on failure. */
 bool menusPackParseOwned(MenusPack *pack, char *data, size_t size);
+/* Parses a writable demo_grid.txt buffer, retaining no pointers to it. */
+bool menusPackDemoGrids(MenusPack *pack, char *data, size_t size);
+/* Takes ownership of a malloc buffer and replaces the current maps only on success. */
+bool menusPackMapsOwned(MenusPack *pack, uint8_t *data, size_t size);
 void menusPackFree(MenusPack *pack);
 /* Identity of parsed race slots and progression rules. 0 means no parsed catalog. */
 uint64_t menusPackCatalogId(const MenusPack *pack);

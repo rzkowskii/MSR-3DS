@@ -1,6 +1,7 @@
 /* 3DS glue of the original frontend (see menus_fe.h and menus_fe_draw.h). */
 #ifdef __3DS__
 #include "menus_fe.h"
+#include "dash_target.h"
 
 #include <citro2d.h>
 #include <stdio.h>
@@ -650,8 +651,7 @@ bool menusFeDraw(const MenusFlow *flow, C3D_RenderTarget *top, C3D_RenderTarget 
 	for (int screen = FE_TOP; screen <= FE_BOTTOM; screen++) {
 		C3D_RenderTarget *target = screen == FE_TOP ? top : bottom;
 		if (!target) continue;
-		C2D_TargetClear(target, C2D_Color32(0, 0, 0, 255));
-		C2D_SceneBegin(target);
+		dashBeginPanel(target, C2D_Color32(0, 0, 0, 255));
 		if (below) feDrawPage(&g.pack, &under, &gfx, screen);
 		feDrawPage(&g.pack, &frame, &gfx, screen);
 		if (screen == FE_TOP) {

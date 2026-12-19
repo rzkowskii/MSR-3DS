@@ -1,12 +1,12 @@
 /* See effects_shadow_skid.h. Blend preset 5 for shadows and skid marks (0x8c029cc8, TSP 0x0c91a4c0):
- * road x (1 - texture x vertex colour), no fog, bilinear, clamp. Preset 3 for headlight road beams
+ * road x (1 - texture x vertex colour), no fog, bilinear, clamp. The 3DS uses a black alpha mask. Preset 3 for headlight road beams
  * (0x8c0d0e18): translucent additive ONE/ONE, no fog, depth write off. */
 #include "effects_shadow_skid.h"
 
-#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include "effects_draw.h"
+#include "render_vram.h"
 #include "effects_skid.h"
 #include "shadow_car.h"
 
@@ -14,9 +14,12 @@ static EffectTexture shadowTexture, treadTexture, beamTexture;
 static bool loaded, beamLoaded;
 static Skid skid;
 static ShadowCorner corners[SHADOW_CAR_CORNERS];
-static EffectVertex vertices[6 * SKID_NODES]; /* every segment of the ring, as two triangles */
-
-_Static_assert(6 * SKID_NODES >= SHADOW_CAR_CORNERS, "one scratch list serves both effects");
+static SkidMesh marks;
+/* effectsDraw copies each list before the next decal reuses this scratch space. */
+static union {
+    EffectVertex vertices[SHADOW_CAR_CORNERS];
+    uint16_t clipped[SKID_CORNERS];
+} scratch;
 
 static bool loadOne(EffectTexture *texture, const char *root, const char *name)
 {
@@ -34,9 +37,21 @@ bool effectsShadowSkidLoad(const char *packRoot)
     } else {
         /* Optional so packs built before BeamTest was exported keep shadows and skid marks. */
         beamLoaded = loadOne(&beamTexture, packRoot, "beam.tex");
+        shadowTexture.trace = FX_SHADOW;
+        treadTexture.trace = FX_TREAD;
+        beamTexture.trace = FX_BEAM;
     }
     effectsShadowSkidReset();
     return loaded;
+}
+
+void effectsShadowSkidPlaceVram(bool night)
+{
+    if (loaded) {
+        renderVramPlace(&shadowTexture.tex);
+        renderVramPlace(&treadTexture.tex);
+    }
+    if (night && beamLoaded) renderVramPlace(&beamTexture.tex);
 }
 
 void effectsShadowSkidUnload(void)
@@ -47,13 +62,19 @@ void effectsShadowSkidUnload(void)
     loaded = beamLoaded = false;
 }
 
-void effectsShadowSkidReset(void) { skidReset(&skid); }
+void effectsShadowSkidReset(void)
+{
+    skidReset(&skid);
+    skidMeshBuild(&marks, &skid);
+}
 
 void effectsShadowSkidReleaseCar(unsigned car) { skidReleaseCar(&skid, car); }
 
 void effectsShadowSkidTick(const uint8_t *const records[], unsigned count, float cameraX)
 {
-    if (loaded) skidTick(&skid, records, count, cameraX);
+    /* Rebuild in the simulation step while the previous frame may still
+     * be drawing. The GPU only reads the separate per-view copies. */
+    if (loaded && skidTick(&skid, records, count, cameraX)) skidMeshBuild(&marks, &skid);
 }
 
 void effectsShadowDraw(const VehicleGroundGrid *ground, const uint8_t *record, float halfX, float halfZ,
@@ -65,8 +86,8 @@ void effectsShadowDraw(const VehicleGroundGrid *ground, const uint8_t *record, f
     const size_t count = shadowCarProject(ground, body, halfX, halfZ, corners, SHADOW_CAR_CORNERS);
     if (!count) return;
     /* car+0x4f8, set by the CARS render 0x8c036120 (D divided by 3 when TV camera is active). */
-    shadowCarVertices(corners, count, skidFogFade(body + 12, camera, fog, tvCamera ? 1 : 0), vertices);
-    effectsDrawTriangles(vertices, (unsigned)count, &shadowTexture, EFFECT_BLEND_DARKEN, true, false);
+    shadowCarVertices(corners, count, skidFogFade(body + 12, camera, fog, tvCamera ? 1 : 0), scratch.vertices);
+    effectsDrawTriangles(scratch.vertices, (unsigned)count, &shadowTexture, EFFECT_BLEND_DARKEN, false, false);
 }
 
 void effectsBeamDraw(const VehicleGroundGrid *ground, const uint8_t *record, const float lamp[3], bool viewed)
@@ -76,33 +97,15 @@ void effectsBeamDraw(const VehicleGroundGrid *ground, const uint8_t *record, con
     memcpy(body, record, sizeof body);
     const size_t count = shadowCarBeamProject(ground, body, lamp, viewed, corners, SHADOW_CAR_CORNERS);
     if (!count) return;
-    shadowCarBeamVertices(corners, count, vertices);
-    effectsDrawTriangles(vertices, (unsigned)count, &beamTexture, EFFECT_BLEND_ADD, false, false);
-}
-
-/* Keeps the triangles with a corner within limit of the camera on every axis. */
-static size_t withinReach(size_t count, const float camera[3], float limit)
-{
-    size_t kept = 0;
-    for (size_t t = 0; t + 3 <= count; t += 3) {
-        bool outside[3] = {true, true, true};
-        for (int i = 0; i < 3; i++) {
-            const EffectVertex *v = &vertices[t + i];
-            outside[0] = outside[0] && fabsf(v->x - camera[0]) > limit;
-            outside[1] = outside[1] && fabsf(v->y - camera[1]) > limit;
-            outside[2] = outside[2] && fabsf(v->z - camera[2]) > limit;
-        }
-        if (outside[0] || outside[1] || outside[2]) continue;
-        memmove(&vertices[kept], &vertices[t], 3 * sizeof *vertices);
-        kept += 3;
-    }
-    return kept;
+    shadowCarBeamVertices(corners, count, scratch.vertices);
+    effectsDrawTriangles(scratch.vertices, (unsigned)count, &beamTexture, EFFECT_BLEND_ADD, false, false);
 }
 
 void effectsSkidDraw(const float camera[3], int fog, bool tvCamera, float reach)
 {
     if (!loaded) return;
-    size_t count = skidTriangles(&skid, camera, fog, tvCamera ? 1 : 0, vertices, 6 * SKID_NODES);
-    if (reach > 0.0f) count = withinReach(count, camera, reach + 5.0f);
-    if (count) effectsDrawTriangles(vertices, (unsigned)count, &treadTexture, EFFECT_BLEND_DARKEN, true, false);
+    const float limit = reach > 0.0f ? reach + 5.0f : 0.0f;
+    const unsigned count = skidMeshView(&marks, &skid, camera, fog, tvCamera, limit, scratch.clipped);
+    if (count) effectsDrawIndexedMask(marks.vertices, marks.count, limit ? scratch.clipped : marks.indices,
+                                      count, &treadTexture);
 }

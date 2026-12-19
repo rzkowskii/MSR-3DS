@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "audio_settings.h"
+#include "audio_cd_save.h"
 #include "diag.h"
 #include "saves_profile.h"
 
@@ -20,6 +21,24 @@ void menusProfileBind(FsessStore *store, const MenusPack *pack)
 }
 
 bool menusProfileBound(void) { return g_store && g_pack; }
+
+void menusProfileReadStereo(AudioCdSettings *out)
+{
+	audioCdReadSave(g_store ? &g_store->profile : NULL, out);
+}
+
+bool menusProfileSetStereo(const AudioCdSettings *settings)
+{
+	if (!g_store || !settings) return false;
+	AudioCdSettings previous;
+	menusProfileReadStereo(&previous);
+	if (previous.radioOn == settings->radioOn && previous.cdIndex == settings->cdIndex &&
+	    previous.playMode == settings->playMode && previous.personalCount == settings->personalCount &&
+	    !memcmp(previous.personalTracks, settings->personalTracks, AUDIO_CD_PERSONAL_MAX)) return false;
+	audioCdWriteSave(&g_store->profile, settings);
+	g_store->dirty = true;
+	return true;
+}
 
 static void name12(const SavesProfile *p, size_t at, char out[13])
 {

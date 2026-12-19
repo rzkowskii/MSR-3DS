@@ -36,6 +36,9 @@ void feAudioSetMusic(bool musicOn);
  * retail 0x8c06ab96(1) does: list index 1, at the MASTER CD level (or 0 with FRONTEND MUSIC off). */
 void feAudioPlayTrack(const char *rel);
 void feAudioStopTrack(void);
+/* Give the Options player both music voices until it returns them. */
+bool feAudioLeaveList(void);
+void feAudioReturnToList(void);
 /* Boot, before the first feAudioOpen and outside any frame loop: audioPlayerPrewarm (audio.cfg read once, ndspInit once when the
  * config asks for the DSP) plus one "PERF AUDIO prewarm ms=N cfg=0|1 dsp=up|none|failed" line. Idempotent; the entry still works
  * without it. */

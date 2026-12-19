@@ -55,7 +55,7 @@ CURVE_BASE = 0x64     # Curve knots (11 floats)
 DRIVE_RATIO = 0x40
 PEAK_TORQUE = 0x34
 
-_libc = ctypes.CDLL(None)
+_libc = ctypes.CDLL("ucrtbase.dll" if sys.platform == "win32" else None)
 _libc.strtof.restype = ctypes.c_float
 _libc.strtof.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
 
@@ -194,8 +194,8 @@ def part_bounds32(part):
     return [rnd32(centre[i] - half[i]) for i in range(3)], [rnd32(centre[i] + half[i]) for i in range(3)]
 
 
-def chain_half_extents32(parts):
-    """Half extents of the union of a part chain (0x8c08fa54 then the *0.5 of 0x8c033d38); hidden parts are skipped."""
+def chain_bounds32(parts):
+    """Bounds, centre and half extents of the union of a part chain (0x8c08fa54 then the *0.5 of 0x8c033d38); hidden parts are skipped."""
     low, high = [1e6] * 3, [-1e6] * 3
     for part in parts:
         if part['flags'] & PART_HIDDEN:
@@ -204,7 +204,11 @@ def chain_half_extents32(parts):
         low = [min(a, b) for a, b in zip(low, lo)]
         high = [max(a, b) for a, b in zip(high, hi)]
     mid = [rnd32(rnd32(low[i] + high[i]) * 0.5) for i in range(3)]
-    return [rnd32(high[i] - mid[i]) for i in range(3)]
+    return low, high, mid, [rnd32(high[i] - mid[i]) for i in range(3)]
+
+
+def chain_half_extents32(parts):
+    return chain_bounds32(parts)[3]
 
 
 def hull_chain(parts):
@@ -233,6 +237,9 @@ def extents32(model):
 def game_cars_level(data):
     """(physics block 0x178 bytes, level model in the single-model layout) of a decoded GAME/CARS container: level 1, else 2."""
     from car_model import race_model_level
+    if data[:4] == b'Pak\x1b':
+        from pak_unpack import unpak
+        data = unpak(data)
     header, = struct.unpack_from('<I', data)
     if header != 4 + BLOCK_BYTES:
         raise ValueError('GAME/CARS container: unexpected parameter prefix size')
@@ -261,9 +268,6 @@ def game_cars_file(cars, car_id, roof=None):
 def packet_from_game_cars(cars, game_cars, car_id='ASTRA_SPORT'):
     """The packet from a GAME/CARS/<MODEL>.<roof> file (raw Pak or decoded): definition image from CARS.INI, physics block
     and float32 extents from the container's race level."""
-    if game_cars[:4] == b'Pak\x1b':
-        from pak_unpack import unpak
-        game_cars = unpak(game_cars)
     from car_model import decode
     block, level_model = game_cars_level(game_cars)
     general, car = car_sections(cars, car_id)

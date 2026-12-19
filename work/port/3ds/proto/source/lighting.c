@@ -116,27 +116,20 @@ bool lightingPlateLoad(const char *path,uint32_t corners,LightingSpan *plate)
     *plate=(LightingSpan){(uint32_t)first,(uint32_t)count};
     return true;
 }
-static void tintSpan(const VehicleLighting *lighting,const uint8_t values[257],uint32_t face,LightingSpan span,uint8_t (*rgba)[4])
+/* E129 and E123 2A: these nodes have a single face colour. Directional
+ * lighting already enters the side factor of the wheels and brakes. */
+static void flatSpan(uint32_t vertices,uint32_t colour,LightingSpan span,uint8_t (*rgba)[4])
 {
-    if (span.first>lighting->count || span.count>lighting->count-span.first) return;
-    const unsigned channel[3]={(face>>16)&255,(face>>8)&255,face&255};
-    for (uint32_t i=span.first;i<span.first+span.count;i++) {
-        const uint32_t id=lighting->corners[i].index;
-        for (unsigned c=0;c<3;c++) rgba[i][c]=id<256 ? (uint8_t)((channel[c]*values[id]+127)/255) : values[256];
-        rgba[i][3]=255;
-    }
+    if (span.first>vertices || span.count>vertices-span.first) return;
+    const uint8_t pixel[4]={(colour>>16)&255,(colour>>8)&255,colour&255,255};
+    for (uint32_t i=span.first;i<span.first+span.count;i++) memcpy(rgba[i],pixel,sizeof pixel);
 }
-void lightingCarParts(const VehicleLighting *lighting,const uint8_t values[257],uint32_t face,const float side[2],const uint8_t *car,
+void lightingCarParts(uint32_t vertices,uint32_t face,const float side[2],const uint8_t *car,
                       const LightingSpan part[12],LightingSpan plate,bool night,uint8_t (*rgba)[4])
 {
     /* The original sets the plate node unlit (0x8c033d38:220) and draws it flat: car+0x3d0 by day, the saturating +0x40
      * by night (0x8c0371c4:1745-1770); the directional values never touch it (qa/evidence/E123-e120-sceptic.md, 2A). */
-    if (plate.count && plate.first<=lighting->count && plate.count<=lighting->count-plate.first) {
-        const uint32_t flat=lightingPlateFace(face,night);
-        for (uint32_t i=plate.first;i<plate.first+plate.count;i++) {
-            rgba[i][0]=(flat>>16)&255;rgba[i][1]=(flat>>8)&255;rgba[i][2]=flat&255;rgba[i][3]=255;
-        }
-    }
+    if (plate.count) flatSpan(vertices,lightingPlateFace(face,night),plate,rgba);
     for (unsigned i=0;i<12;i++) {
         if (!part[i].count) continue;
         const unsigned k=i&3;
@@ -146,6 +139,6 @@ void lightingCarParts(const VehicleLighting *lighting,const uint8_t values[257],
             if (car) memcpy(&heat,car+0x5c+0x6c*k+0x68,sizeof heat);
             colour=lightingDiscFace(colour,heat);
         }
-        tintSpan(lighting,values,colour,part[i],rgba);
+        flatSpan(vertices,colour,part[i],rgba);
     }
 }

@@ -3,6 +3,10 @@ import ctypes as C
 import struct
 import subprocess
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts'))
+import msr_native
 
 LSRC = Path(__file__).resolve().parent.parent / 'proto/source'
 BIN = b""
@@ -19,6 +23,9 @@ def put(buf, off, fmt, *v): struct.pack_into('<' + fmt, buf, off, *v)
 
 
 def build(workdir, name, sources):
+    native = msr_native.library()
+    if native:
+        return C.CDLL(str(native))
     so = Path(workdir) / (name + '.so')
     flags = ['-O2', '-std=gnu11', '-ffp-contract=off', '-shared', '-fPIC']
     subprocess.run(['cc', *flags, *map(str, sources), '-lm', '-o', str(so)], check=True, timeout=120)

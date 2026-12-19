@@ -15,6 +15,12 @@ static u32 movedCount, movedBytes, movedEtc1, movedMipmapped, refused;
 /* One upload buffer for the restore, as large as the largest moved texture, so that a resume allocates nothing. */
 static void *staging;
 static u32 stagingBytes;
+static u32 reserve = VRAM_RESERVE;
+
+void renderVramReserve(u32 bytes)
+{
+	reserve = bytes > VRAM_RESERVE ? bytes : VRAM_RESERVE;
+}
 
 /* F9 console A/B: an optional file vram_budget.txt in the pack folder holds the most bytes of textures to move to video
  * memory (0: none, so every texture stays in linear memory). Absent or unreadable: no limit. The RENDER VRAM line logs
@@ -42,12 +48,12 @@ bool renderVramPlace(C3D_Tex *tex)
 		if (moved[i].tex == tex) return false;
 	const long budget = budgetBytes();
 	if (budget >= 0 && (long)(movedBytes + bytes) > budget) {
-		refused++;
+		if (reserve == VRAM_RESERVE) refused++;
 		return false;
 	}
 	const u32 free_ = vramSpaceFree();
-	if (!linear || !bytes || free_ < bytes || free_ - bytes < VRAM_RESERVE) {
-		refused++;
+	if (!linear || !bytes || free_ < bytes || free_ - bytes < reserve) {
+		if (reserve == VRAM_RESERVE) refused++;
 		return false;
 	}
 	void *pixels = malloc(bytes);

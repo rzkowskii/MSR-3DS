@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "effects_draw.h"
+#include "render_vram.h"
 #include "effects_flare.h"
 
 static const float NEAR_DEPTH = 0.1f; /* matches RENDER_NEAR (original 0x3dcccccd) */
@@ -21,7 +22,8 @@ static EffectsFlareState states[EFFECTS_FLARE_SLOTS];
 static EffectTexture texture;
 static bool loaded;
 static float lensFocalX, lensFocalY;
-static EffectVertex glows[EFFECTS_FLARE_GLOW_VERTICES], streaks[EFFECTS_FLARE_STREAK_VERTICES];
+static EffectVertex glows[EFFECTS_FLARE_SLOTS * EFFECTS_FLARE_GLOW_VERTICES];
+static EffectVertex streaks[EFFECTS_FLARE_SLOTS * EFFECTS_FLARE_STREAK_VERTICES];
 
 bool effectsFlareLoad(const char *topRoot, const char *vehicleId)
 {
@@ -55,6 +57,11 @@ bool effectsFlareLoad(const char *topRoot, const char *vehicleId)
         effectsFlareUnload();
     }
     return loaded;
+}
+
+void effectsFlarePlaceVram(void)
+{
+    if (texture.ready) renderVramPlace(&texture.tex);
 }
 
 void effectsFlareUnload(void)
@@ -127,18 +134,21 @@ void effectsFlareDraw(const C3D_Mtx *view, const float eye[3], const uint8_t *co
         camera.focalY = lensFocalY;
     }
     EffectsFlareData slotData = data;
+    /* Additive and depth read-only: all streaks can precede all glows. Keep a
+     * full slot free per call even when a nearer car uses every lamp. */
+    size_t allGlows = 0, allStreaks = 0;
     for (unsigned i = 0; i < count && i < EFFECTS_FLARE_SLOTS; i++) {
         if (!records[i]) continue;
         slotData.model = slotModels[i];
         size_t glowCount = 0, streakCount = 0;
-        effectsFlareBuild(&slotData, &states[i], records[i], i, headlights, &camera, glows,
-                          EFFECTS_FLARE_GLOW_VERTICES, &glowCount, streaks, EFFECTS_FLARE_STREAK_VERTICES,
-                          &streakCount);
-        if (streakCount)
-            effectsDrawTriangles(streaks, (unsigned)streakCount, NULL, EFFECT_BLEND_ADD, false, false);
-        if (glowCount)
-            effectsDrawTriangles(glows, (unsigned)glowCount, &texture, EFFECT_BLEND_ADD, false, false);
+        effectsFlareBuild(&slotData, &states[i], records[i], i, headlights, &camera, glows + allGlows,
+                          EFFECTS_FLARE_GLOW_VERTICES, &glowCount, streaks + allStreaks,
+                          EFFECTS_FLARE_STREAK_VERTICES, &streakCount);
+        allGlows += glowCount;
+        allStreaks += streakCount;
     }
+    if (allStreaks) effectsDrawTriangles(streaks, (unsigned)allStreaks, NULL, EFFECT_BLEND_ADD, false, false);
+    if (allGlows) effectsDrawTriangles(glows, (unsigned)allGlows, &texture, EFFECT_BLEND_ADD, false, false);
 }
 
 unsigned effectsFlareRainLamps(const float eye[3], const uint8_t *const records[], unsigned count, bool headlights,

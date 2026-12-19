@@ -17,12 +17,15 @@
 #include <citro3d.h>
 #include "audio_cd.h"
 #include "dash_3ds.h"
+#include "handheld_store.h"
 #include "diag.h"
 #include "frontend_audio.h"
 #include "intro_movie.h"
 #include "menus_credits.h"
 #include "menus_fe.h"
 #include "menus_profile.h"
+#include "race_radio.h"
+#include "render_frame.h"
 
 static MenusCreditsPack g_creditsPack;
 static MenusCreditsState g_creditsState;
@@ -31,6 +34,72 @@ static bool g_creditsActive;
 static const char *g_root = "sdmc:/3ds/msr3ds/";
 static MenusViewLines g_shown;
 static bool g_console = true, g_touchUi, g_waitBackRelease;
+
+/* Options borrows both music voices while its native player is open.
+ * The feeder retains its root pointer, so keep the path for the whole session. */
+static char g_playerRoot[192];
+static RaceRadio g_player;
+static AudioStereoUi g_stereo;
+
+static bool openPlayer(void)
+{
+	if (!feAudioLeaveList()) return false;
+	memset(&g_player, 0, sizeof g_player);
+	AudioCdSettings cd;
+	menusProfileReadStereo(&cd);
+	raceRadioConfigureStereo(&g_player, &cd);
+	if (!raceRadioStartPlayer(&g_player, g_root, g_playerRoot, (uint32_t)svcGetSystemTick())) {
+		feAudioReturnToList();
+		return false;
+	}
+	audioStereoOpen(&g_stereo);
+	g_stereo.options = true;
+	diagLog("OPTIONS STEREO open city=%d station=%d mode=%s disc=%u", g_player.city, g_player.station + 1,
+	        g_player.cdMode ? "cd" : "radio", (unsigned)g_player.cd.cfg.cdIndex + 1);
+	return true;
+}
+
+static void closePlayer(void)
+{
+	AudioCdSettings cd;
+	raceRadioGetStereo(&g_player, &cd);
+	bool changed = menusProfileSetStereo(&cd);
+	diagLog("OPTIONS STEREO close changed=%u mode=%s disc=%u opens=%lu failed=%lu gave_up=%d", (unsigned)changed,
+	        cd.radioOn ? "radio" : "cd", (unsigned)cd.cdIndex + 1, (unsigned long)g_player.audio.log_opens,
+	        (unsigned long)g_player.audio.log_open_fail, g_player.audio.gave_up);
+	audioStereoClose(&g_stereo);
+	raceRadioStop(&g_player);
+	feAudioReturnToList();
+}
+
+static void stepPlayer(unsigned down, const touchPosition *tap)
+{
+	const AudioStereoAction action = tap ? audioStereoTouch(&g_stereo, g_player.cdMode, tap->px, tap->py)
+	                                     : audioStereoStep(&g_stereo, g_player.cdMode, menus3dsButtons(down));
+	if (!g_stereo.open) { closePlayer(); return; }
+	if (action == AUDIO_STEREO_ACT_NONE) return;
+	raceRadioStereoAction(&g_player, action);
+	AudioStereoStatus st;
+	raceRadioGetStereoStatus(&g_player, &st);
+	diagLog("OPTIONS STEREO source=%s action=%d mode=%s city=%d station=%d disc=%u track=%u state=%d",
+	        tap ? "touch" : "pad", (int)action, st.cdMode ? "cd" : "radio", g_player.city, st.station + 1,
+	        (unsigned)st.cdIndex + 1, (unsigned)st.trackIndex + 1, (int)st.playState);
+}
+
+static void drawPlayer(MenusViewLines v, bool title, unsigned frame)
+{
+	static const char *const city[] = {"San Francisco", "London", "Tokyo"};
+	AudioStereoStatus st;
+	raceRadioGetStereoStatus(&g_player, &st);
+	audioStereoRender(&g_stereo, &st, v);
+	if (!st.cdMode)
+		snprintf(v[1], sizeof v[1], "%s   %s", city[g_player.city], radio_station_name(g_player.city, st.station));
+	dash3dsDrawStereo(v, &g_stereo, &st);
+	if (title) {
+		dash3dsSetPageTitle(st.cdMode ? "CD Player" : "Radio");
+		dash3dsDrawTitle(frame, v[1], NULL);
+	}
+}
 
 typedef struct {
 	const char *dir;
@@ -77,6 +146,48 @@ MenusAction menus3dsTouchItem(MenusFlow *flow, int item, int cursorItem)
 	return MENUS_ACT_NONE;
 }
 
+static void loadCircuitMaps(MenusPack *pack, const char *root)
+{
+	char path[256];
+	const int n = snprintf(path, sizeof path, "%scircuit_maps.bin", root);
+	if (n < 0 || (size_t)n >= sizeof path) return;
+	FILE *in = fopen(path, "rb");
+	if (!in) {
+		if (errno != ENOENT) diagLog("COURSE MAPS read failed");
+		return;
+	}
+	struct stat st;
+	size_t size = !fstat(fileno(in), &st) && S_ISREG(st.st_mode) &&
+	              st.st_size > 0 && st.st_size <= (off_t)MENUS_MAP_BYTES ?
+	              (size_t)st.st_size : 0;
+	uint8_t *data = size ? malloc(size) : NULL;
+	bool ok = data && fread(data, 1, size, in) == size && fgetc(in) == EOF && !ferror(in);
+	if (fclose(in) || !ok) {
+		free(data);
+		ok = false;
+	} else ok = menusPackMapsOwned(pack, data, size);
+	if (ok) diagLog("COURSE MAPS loaded circuits=%d bytes=%u", pack->circuitCount, (unsigned)size);
+	else diagLog("COURSE MAPS unavailable, using text preview");
+}
+
+static void loadDemoGrids(MenusPack *pack, const char *root)
+{
+	char path[256];
+	const int n = snprintf(path, sizeof path, "%sdemo_grid.txt", root);
+	if (n < 0 || (size_t)n >= sizeof path) return;
+	FILE *in = fopen(path, "rb");
+	if (!in) {
+		if (errno != ENOENT) diagLog("DEMO grid read failed");
+		return;
+	}
+	char *data = malloc(MENUS_DEMO_BYTES + 1);
+	const size_t size = data ? fread(data, 1, MENUS_DEMO_BYTES + 1, in) : 0;
+	const bool readOk = !ferror(in) && feof(in);
+	const bool loaded = fclose(in) == 0 && readOk && menusPackDemoGrids(pack, data, size);
+	free(data);
+	diagLog("DEMO grid %s", loaded ? "loaded" : "invalid, using legacy selection");
+}
+
 MenusCatalogLoad menus3dsLoadPack(MenusPack *pack, const char *root)
 {
 	char path[256];
@@ -120,6 +231,8 @@ MenusCatalogLoad menus3dsLoadPack(MenusPack *pack, const char *root)
 	}
 	if (!menusPackParseOwned(pack, data, size))
 		return (MenusCatalogLoad){MENUS_CATALOG_UNUSABLE, "Invalid frontend.msrfe catalog"};
+	loadDemoGrids(pack, root);
+	loadCircuitMaps(pack, root);
 	return (MenusCatalogLoad){MENUS_CATALOG_LOADED, NULL};
 }
 
@@ -139,7 +252,7 @@ static MenusPackStatus probeSd(const char *dir, void *user)
 	}
 	if (!S_ISREG(st.st_mode) || st.st_size <= 0) return MENUS_PACK_UNREADABLE;
 	const MenusFlow *flow=user;
-	const MenusVehicle *vehicle=menusSelectedVehicle(flow);
+	const MenusVehicle *vehicle=menusRaceVehicle(flow);
 	if (vehicle && vehicle->sharedCircuit) {
 		if (!menusPlayerVehicleRegionPath(vehicle,g_root,flow->pack,"vehicle_export.txt",path,sizeof path))
 			return MENUS_PACK_VEHICLE_UNREADABLE;
@@ -205,7 +318,7 @@ static void syncDisplayProbes(const MenusFlow *flow)
 {
 	u32 resume = __atomic_load_n(&g_displayResume, __ATOMIC_RELAXED);
 	/* Pack status is keyed by catalog directory, independent of the current screen. */
-	const MenusVehicle *vehicle=menusSelectedVehicle(flow);
+	const MenusVehicle *vehicle=menusRaceVehicle(flow);
 	if (g_displayResumeSeen != resume || g_displayVehicle != vehicle) {
 		g_displayResumeSeen = resume;
 		g_displayVehicle = vehicle;
@@ -364,6 +477,7 @@ const char *menus3dsInputHint(MenusState state)
 	case MENUS_PRERACE: return "A Select   B Leave";
 	case MENUS_RESULTS: return "A Select   B List";
 	case MENUS_SETTINGS: return "A Select   B Discard";
+	case MENUS_TRIAL_CREATE: return "Left/Right Change   A Select";
 	case MENUS_GARAGE: return "L/R Page   A Select   B Back";
 	case MENUS_MODE: case MENUS_CHAPTERS: case MENUS_EVENTS:
 	case MENUS_CITY: case MENUS_CIRCUITS: case MENUS_OPTIONS:
@@ -379,6 +493,7 @@ const char *menus3dsBackLabel(MenusState state)
 	case MENUS_HOME: return "Quit";
 	case MENUS_PAUSE: return "Resume";
 	case MENUS_CONFIRM: return "Cancel";
+	case MENUS_INTERNET: case MENUS_TRIAL_CREATE: case MENUS_TRIAL_SELECT: case MENUS_SPEED_CAR: case MENUS_SPEED_CITY:
 	case MENUS_MODE: case MENUS_GARAGE: case MENUS_CAR_CHALLENGE: case MENUS_CAR_OPTIONS: case MENUS_CHAPTERS: case MENUS_EVENTS:
 	case MENUS_CITY: case MENUS_CIRCUITS: case MENUS_OPTIONS: case MENUS_SETTINGS:
 	case MENUS_WELCOME: case MENUS_RECORDS: case MENUS_RECORD_DETAIL:
@@ -493,6 +608,8 @@ static const char *backgroundFor(MenusState s)
 	case MENUS_GARAGE: case MENUS_CAR_CHALLENGE: case MENUS_CAR_OPTIONS: return "PIC_GARAGE";
 	case MENUS_CHAPTERS: case MENUS_EVENTS: return "PIC_CHAPTER";
 	case MENUS_CITY: case MENUS_CIRCUITS: return "PIC_CITIES";
+	case MENUS_SPEED_CAR: return "PIC_GARAGE";
+	case MENUS_SPEED_CITY: case MENUS_TRIAL_CREATE: case MENUS_TRIAL_SELECT:
 	case MENUS_PRERACE: return "PIC_TIMEATTACK";
 	case MENUS_PAUSE: case MENUS_CONFIRM: return "PIC_QUIT";
 	case MENUS_RESULTS: return "PIC_RESULTS";
@@ -537,6 +654,10 @@ static const char *pageTitleFor(MenusState s)
 	switch (s) {
 	case MENUS_MODE: return "Game Mode Select";
 	case MENUS_HOME: return "Home";
+	case MENUS_INTERNET: return "Internet";
+	case MENUS_SPEED_CAR: case MENUS_SPEED_CITY: return "Speed Challenge";
+	case MENUS_TRIAL_CREATE: return "Create Time Trial";
+	case MENUS_TRIAL_SELECT: return "Select Time Trial";
 	case MENUS_GARAGE: return "Your Garage";
 	case MENUS_WELCOME: return "Street Racing";
 	case MENUS_CHAPTERS: return "Chapter Select";
@@ -662,6 +783,9 @@ static MenusAction runTouch(MenusFlow *flow, int benchmarkRace, unsigned *budget
                            unsigned returnedChapterSession)
 {
 	DashMenuLayout layout = {.cursorItem = -1};
+	QuickPanel grid = {0};
+	HandheldPanel setup = {0};
+	u64 setupSavedUntil = 0;
 	MenusAction a = MENUS_ACT_EXIT_APP;
 	unsigned frame = 0;
 	bool presented = false;   /* has any frame of this session drawn: the first one must (see below) */
@@ -687,7 +811,7 @@ static MenusAction runTouch(MenusFlow *flow, int benchmarkRace, unsigned *budget
 		const bool original = menusFeCovers(flow);   /* the original page was on screen: it owns the tap */
 		bool tapped = false;
 		touchPosition feTouch = {0};
-		if (original && benchmarkRace < 0 && (down & KEY_TOUCH) && !menus3dsButtons(down)) {
+		if ((original || g_stereo.open || grid.open || setup.open) && benchmarkRace < 0 && (down & KEY_TOUCH) && !menus3dsButtons(down)) {
 			hidTouchRead(&feTouch);
 			tapped = true;
 		} else if (benchmarkRace < 0 && (down & KEY_TOUCH) && !menus3dsButtons(down)) {
@@ -696,7 +820,55 @@ static MenusAction runTouch(MenusFlow *flow, int benchmarkRace, unsigned *budget
 			hit = dashMenuHit(&layout, tp.px, tp.py);
 		}
 		/* A confirming tap gets one input step on the page that supplied its hitbox. */
-		if (tapped) {
+		if (g_stereo.open) {
+			stepPlayer(down, tapped ? &feTouch : NULL);
+			a = MENUS_ACT_NONE;
+		} else if (setup.open) {
+			const u32 pad = down & ~(KEY_CPAD_LEFT | KEY_CPAD_RIGHT | KEY_CPAD_UP | KEY_CPAD_DOWN);
+			bool apply = handheldStep(&setup, menus3dsButtons(pad), tapped ? feTouch.px : -1, tapped ? feTouch.py : -1);
+			if (setup.saveRequested) {
+				SavesFs fs;
+				savesFsPosix(&fs);
+				apply = handheldSaveFinished(&setup, handheldSave(&fs, g_root, &setup.draft));
+				if (apply) setupSavedUntil = osGetTime() + 2400;
+				diagLog("3DS SETUP save=%s", apply ? "verified" : "unconfirmed");
+			}
+			if (!setup.open) {
+				dashMenuInvalidate(&layout);
+				if (apply) {
+					const HandheldPrefs *prefs = handheldSession();
+					ControlsConfig cfg;
+					controlsDefaultConfig(&cfg);
+					handheldControls(prefs, &cfg);
+					diagLog("3DS SETUP apply screen=%u night=%u dead_zone=%d pedal_ticks=%d",
+					        prefs->wide ? 800u : 400u, prefs->night, cfg.deadZone, cfg.rampFrames);
+				} else diagLog("3DS SETUP cancel");
+			}
+			a = MENUS_ACT_NONE;
+		} else if (!original && benchmarkRace < 0 && flow->state == MENUS_SETTINGS &&
+		           (hit == DASH_MENU_HANDHELD || menus3dsButtons(down) == MENUS_BTN_Y)) {
+			dash3dsStopReader();
+			dashMenuInvalidate(&layout);
+			setupSavedUntil = 0;
+			handheldOpen(&setup, renderFrameWideSupported(), renderFrameWantsWide());
+			diagLog("3DS SETUP open source=%s wide_available=%u", hit == DASH_MENU_HANDHELD ? "touch" : "pad",
+			        (unsigned)setup.canWide);
+			a = MENUS_ACT_NONE;
+		} else if (grid.open) {
+			quickPanelStep(&grid, flow, menus3dsButtons(down), tapped ? feTouch.px : -1, tapped ? feTouch.py : -1);
+			if (!grid.open) {
+				dashMenuInvalidate(&layout);
+				diagLog("QUICK SETUP close laps=%d time=%d weather=%d rivals=%d",
+				        flow->quickLaps, flow->quickTimeOfDay, flow->quickWeather, menusQuickOppCount(flow));
+			}
+			a = MENUS_ACT_NONE;
+		} else if (!original && benchmarkRace < 0 && flow->state == MENUS_PRERACE && flow->source == MENUS_SRC_QUICK &&
+		           (hit == DASH_MENU_QUICK || menus3dsButtons(down) == MENUS_BTN_Y)) {
+			grid = (QuickPanel){.open = true};
+			dashMenuInvalidate(&layout);
+			diagLog("QUICK SETUP open source=%s", hit == DASH_MENU_QUICK ? "touch" : "pad");
+			a = MENUS_ACT_NONE;
+		} else if (tapped) {
 			a = menusFeTouch(flow, feTouch.px, feTouch.py);
 			if (a == MENUS_ACT_NONE) a = stepMenu(flow, 0, benchmarkRace, budget);
 		} else if (hit != DASH_MENU_NONE && (hit == layout.cursorItem || hit == DASH_MENU_UP || hit == DASH_MENU_DOWN || hit == DASH_MENU_BACK)) {
@@ -705,6 +877,12 @@ static MenusAction runTouch(MenusFlow *flow, int benchmarkRace, unsigned *budget
 			a = stepMenu(flow, down, benchmarkRace, budget);
 			if (hit >= 0 && a == MENUS_ACT_NONE && flow->state == startedPage && flow->cursor == startedCursor)
 				menus3dsTouchItem(flow, hit, layout.cursorItem);
+		}
+		if (a == MENUS_ACT_STEREO) {
+			dash3dsStopReader();
+			dashMenuInvalidate(&layout);
+			if (!openPlayer()) flow->message = "Radio files unavailable";
+			a = MENUS_ACT_NONE;
 		}
 		if (!menusFeReady()) flow->profilePages = false;   /* the art broke: the port menus' short way again */
 		/* a race's autosave or the lid may have written since: look again before the pages that ask */
@@ -746,7 +924,10 @@ static MenusAction runTouch(MenusFlow *flow, int benchmarkRace, unsigned *budget
 		}
 		if (flow->state != startedPage || flow->cursor != startedCursor || flow->splashIndex != startedSplash)
 			dashMenuInvalidate(&layout);
-		feAudioFrame(flow);   /* cue for the processed action (if any), then advance the player */
+		if (g_stereo.open) {
+			menusFlowTakeCue(flow);
+			raceRadioUpdate(&g_player, false);
+		} else feAudioFrame(flow);
 		hitchTick[PH_AUDIO + 1] = phNow();
 		if (onStart && a == MENUS_ACT_START_RACE) onStart(&flow->launch, benchmarkRace);
 		MenusViewLines v;
@@ -783,7 +964,10 @@ static MenusAction runTouch(MenusFlow *flow, int benchmarkRace, unsigned *budget
 		hitchTick[PH_DRAW + 1] = hitchTick[PH_BEGIN + 1];
 		if (frameStarted) {
 			diagMark("frontend-touch-draw");
-			if ((a == MENUS_ACT_NONE || saving) && menusFeCovers(flow)) {
+			if (g_stereo.open) {
+				drawPlayer(v, title, frame++);
+				drew = true;
+			} else if ((a == MENUS_ACT_NONE || saving) && menusFeCovers(flow)) {
 				dashMenuInvalidate(&layout);
 				dash3dsStopReader();   /* the port backdrop's read ends when an original page takes the screens (E125 Q4a) */
 				drew = menusFeDraw(flow, dash3dsMenuTarget(true), dash3dsMenuTarget(false), saving ? v[0] : feNotice(flow),
@@ -806,8 +990,24 @@ static MenusAction runTouch(MenusFlow *flow, int benchmarkRace, unsigned *budget
 						dash3dsSetPageTitle(pageTitleFor(MENUS_SPLASH));
 						if (sp->caption && *sp->caption) snprintf(status, sizeof status, "%s", sp->caption);
 					} else menus3dsApplyPageStyle(flow->state);
-					dash3dsDrawMenu(v, &layout, menus3dsInputHint(flow->state), a == MENUS_ACT_NONE ? menus3dsBackLabel(flow->state) : NULL);
-					if (title) dash3dsDrawTitle(frame++, status);
+					if (setup.open) {
+						circlePosition circle = {0};
+						hidCircleRead(&circle);
+						dash3dsDrawHandheld(&setup, circle.dx);
+					} else if (!banner && a == MENUS_ACT_NONE && flow->state == MENUS_SETTINGS)
+						dash3dsDrawSettings(v, &layout, menus3dsBackLabel(flow->state),
+						                    setupSavedUntil && osGetTime() < setupSavedUntil);
+					else if (grid.open) dash3dsDrawQuickPanel(flow, &grid);
+					else if (!banner && a == MENUS_ACT_NONE && flow->state == MENUS_PRERACE && flow->source == MENUS_SRC_QUICK)
+						dash3dsDrawQuickSetup(v, &layout, menus3dsBackLabel(flow->state));
+					else dash3dsDrawMenu(v, &layout, menus3dsInputHint(flow->state), a == MENUS_ACT_NONE ? menus3dsBackLabel(flow->state) : NULL);
+					if (title) {
+						MenusEventPreview preview;
+						const bool show = !banner && a == MENUS_ACT_NONE && menusViewEventPreview(flow, &preview);
+						/* Quick Race already names the circuit in the route preview. */
+						const char *line = show && flow->state == MENUS_PRERACE ? "" : status;
+						dash3dsDrawTitle(frame++, line, show ? &preview : NULL);
+					}
 				}
 			}
 			/* The first frame of the session and the first after a race: nothing was drawn yet and the screens hold the
@@ -837,6 +1037,7 @@ static MenusAction runTouch(MenusFlow *flow, int benchmarkRace, unsigned *budget
 		} else if (a != MENUS_ACT_NONE) break;
 		a = MENUS_ACT_EXIT_APP;
 	}
+	if (g_stereo.open) closePlayer();
 	if (g_creditsActive) {
 		menusCreditsFree(&g_creditsPack);
 		g_creditsActive = false;
@@ -869,7 +1070,13 @@ MenusAction menus3dsRun(MenusFlow *flow, int benchmarkRace, void (*onStart)(cons
 						snprintf(flow->nameDefault[i], sizeof flow->nameDefault[i], "%s", menusFeNameDefault(i));
 				menusProfileScan(flow);
 			}
-			if (ok) a = runTouch(flow, benchmarkRace, &budget, onStart, onSave, returnedChapterSession);
+			if (ok) {
+				int n = snprintf(g_playerRoot, sizeof g_playerRoot, "%sradio/", g_root);
+				flow->stereoAvailable = benchmarkRace < 0 && feAudioIsOpen() && n > 0 &&
+				                        (size_t)n < sizeof g_playerRoot && raceRadioPlayerAvailable(g_root, g_playerRoot);
+				a = runTouch(flow, benchmarkRace, &budget, onStart, onSave, returnedChapterSession);
+				flow->stereoAvailable = false;
+			}
 			diagBeginPhase("frontend-dashboard-close");
 			menusFeClose();   /* all frontend art is freed before a race loads */
 			dash3dsClose();

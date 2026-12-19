@@ -289,7 +289,8 @@ void aiRaceCarBegin(RaceCars *rc, int i)
         copyOut(rc, i);
         float steer;
         memcpy(&steer, sim->car + 0x320, 4);
-        rc->car[i].input.steer = -steer;          /* VehicleSimInput's sign, for the drawn wheels */
+        /* Keep the wheel pose finite if the controller lost its target. */
+        rc->car[i].input.steer = isfinite(steer) ? -steer : 0.0f;
     }
     sim->directInput = aiR32(m, drv(i) + 0x220) != 0;
     /* globals the handling reads: the driver's scale D+0x44 (previous tick) and the AI load factors */

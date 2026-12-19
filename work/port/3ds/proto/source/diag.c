@@ -52,7 +52,8 @@ static LightEvent raceLogWake;
 static u32 raceLogging;
 static char raceLog[RACE_LOG_LINES][RING_WIDTH];
 static unsigned raceLogRead,raceLogCount,raceLogDropped;
-static bool raceLogStopping,raceLogDrainTimedOut,logIncomplete,logWriteFailed;
+static bool raceLogStopping,raceLogDrainTimedOut,logIncomplete;
+static _Atomic bool logWriteFailed;
 
 typedef enum { FAULT_NONE, FAULT_NULLWRITE, FAULT_CRASH, FAULT_ASSERT, FAULT_STALL } DiagFault;
 static const char *const faultNames[]={
@@ -74,7 +75,8 @@ static u32 stallPending;
 typedef struct {
     unsigned slot,frames,hitches,sampleCount,tailCount,beginFailures;
     bool queueSample;
-    unsigned long appFreeKiB,linearFreeKiB;
+    unsigned long linearFreeKiB;
+    char appFree[DIAG_MEMORY_TEXT];
     int heapUsedKiB;
     unsigned long long physicsTicks;
     double elapsedMs,stageAvg[DIAG_STAGE_COUNT],physicsAvg,physicsMax,writeMs,failedWaitMs;
@@ -155,6 +157,7 @@ static void raceLogWriter(void *arg)
         }
     }
 }
+static void finishRaceSamples(void);
 void diagBeginRaceLog(void)
 {
     if (__atomic_load_n(&raceLogging,__ATOMIC_ACQUIRE)) return;
@@ -167,6 +170,9 @@ void diagBeginRaceLog(void)
 bool diagEndRaceLog(void)
 {
     if (!__atomic_load_n(&raceLogging,__ATOMIC_ACQUIRE)) return true;
+    /* Finish the partial heartbeat before the worker drains. Otherwise the
+     * last few seconds are lost or counted against the next circuit. */
+    if (!raceLogStopping) finishRaceSamples();
     bool available=raceLogThread!=NULL;
     if (available) {
         LightLock_Lock(&lock);
@@ -190,6 +196,10 @@ bool diagEndRaceLog(void)
             available?"joined":"unavailable",raceLogDropped,(unsigned)logWriteFailed,(unsigned)raceLogDrainTimedOut);
     }
     return true;
+}
+bool diagRaceRecording(void)
+{
+    return raceLogThread && !logIncomplete && !logWriteFailed;
 }
 bool diagLogComplete(void)
 {
@@ -275,11 +285,24 @@ void diagRaceWindow(const char *event,unsigned session,unsigned attempt,int race
 }
 void diagMark(const char *phase){__atomic_store_n(&phase_,phase,__ATOMIC_RELAXED);}
 void diagPhase(const char *phase){diagMark(phase);logUrgent("PHASE %s",phase);}
+void diagAppFree(char out[DIAG_MEMORY_TEXT],bool withUnit)
+{
+    /* libctru's unsigned subtraction wraps if the application region
+     * reports more used bytes than its configured size. */
+    const u32 total=osGetMemRegionSize(MEMREGION_APPLICATION);
+    s64 used=-1;
+    if (!total || R_FAILED(svcGetSystemInfo(&used,0,MEMREGION_APPLICATION)) || used<0 || used>total)
+        strcpy(out,"unknown");
+    else
+        snprintf(out,DIAG_MEMORY_TEXT,"%lu%s",(unsigned long)((total-(u32)used)/1024),withUnit ? " KiB" : "");
+}
 static void memoryLine(const char *tag)
 {
     struct mallinfo mi=mallinfo();
-    logUrgent("MEM %s: app_free=%lu KiB linear_free=%lu KiB heap_used=%d KiB heap_free=%d KiB",tag,
-        (unsigned long)(osGetMemRegionFree(MEMREGION_APPLICATION)/1024),(unsigned long)(linearSpaceFree()/1024),mi.uordblks/1024,mi.fordblks/1024);
+    char appFree[DIAG_MEMORY_TEXT];
+    diagAppFree(appFree,true);
+    logUrgent("MEM %s: app_free=%s linear_free=%lu KiB heap_used=%d KiB heap_free=%d KiB",tag,
+        appFree,(unsigned long)(linearSpaceFree()/1024),mi.uordblks/1024,mi.fordblks/1024);
 }
 static double spinRate(void)
 {
@@ -293,7 +316,19 @@ static bool rotateLog(void)
     makePath(current,"msr.log");
     makePath(previous,"msr.previous.log");
     if (access(current,F_OK)!=0) return errno==ENOENT;
-    if (remove(previous)!=0 && errno!=ENOENT) return false;
+    /* Keep eight launches, including the two names used by existing tools.
+     * Move older logs only at boot, never during a race. */
+    if (access(previous,F_OK)==0) {
+        char src[PATH_WIDTH],dst[PATH_WIDTH],leaf[32];
+        makePath(dst,"msr.7.log");
+        if (remove(dst)!=0 && errno!=ENOENT) return false;
+        for (int i=6;i>=1;i--) {
+            snprintf(leaf,sizeof leaf,"msr.%d.log",i);
+            makePath(src,i==1 ? "msr.previous.log" : leaf);
+            if (rename(src,dst)!=0 && errno!=ENOENT) return false;
+            strcpy(dst,src);
+        }
+    } else if (errno!=ENOENT) return false;
     return rename(current,previous)==0;
 }
 static void writeCrash(const char *kind,const char *detail,const u32 *r,u32 sp,u32 lr,u32 pc,u32 cpsr)
@@ -452,13 +487,87 @@ void diagLabNote(const char *fmt,...)
 }
 /* Presentation (render_pace.h): vblanks the frame being measured lasted, the lock, and the work time under it. */
 static unsigned paceVblanks,paceLock,paceSamples;static double paceSum,paceMax;
+static float paceWorkMs;
 void diagPace(unsigned vblanks,unsigned lock,float workMs)
 {
-    paceVblanks=vblanks;paceLock=lock;
+    paceVblanks=vblanks;paceLock=lock;paceWorkMs=workMs;
     if (lock && workMs>0) {paceSamples++;paceSum+=workMs;if (workMs>paceMax) paceMax=workMs;}
 }
+/* Count only intervals between two consecutive driving frames in the
+ * same attempt. The prior GPU sample belongs to the earlier submission.
+ * Keep exact summed and worst intervals even for stalls longer than 5. */
+static struct {
+    unsigned attempt,first,last,count,total,one,two,worst,worstFrame;
+    unsigned lock1,lock2,missed,worstLock;
+    unsigned draws,tris,binds;
+    float peakGpu,worstGpu,worstWork,worstCommand;
+    unsigned pairs,overOne,overTwo;
+    double pairSum;
+} drive;
+static unsigned roadDraws,roadTris,roadBinds;
+
+static void driveLine(void)
+{
+    if (drive.count) {
+        logWithFlush(LOG_BUFFERED,"ROAD PACE session=%lu attempt=%u first=%u last=%u intervals=%u vblanks=%u"
+                     " one=%u two=%u late=%u worst=%u at=%u gpu_max_ms=%.2f"
+                     " lock1=%u lock2=%u missed=%u at_lock=%u at_gpu_ms=%.2f at_work_ms=%.2f"
+                     " at_draws=%u at_tris=%u at_binds=%u at_cmd_ms=%.2f"
+                     " pair_n=%u pair_sum_ms=%.2f over1=%u over2=%u",
+                     (unsigned long)__atomic_load_n(&progressSession,__ATOMIC_RELAXED),drive.attempt,
+                     drive.first,drive.last,drive.count,drive.total,drive.one,drive.two,
+                     drive.count-drive.one-drive.two,drive.worst,drive.worstFrame,drive.peakGpu,
+                     drive.lock1,drive.lock2,drive.missed,drive.worstLock,drive.worstGpu,drive.worstWork,
+                     drive.draws,drive.tris,drive.binds,drive.worstCommand,
+                     drive.pairs,drive.pairSum,drive.overOne,drive.overTwo);
+        drive.pairs=drive.overOne=drive.overTwo=0;
+        drive.pairSum=0;
+        drive.lock1=drive.lock2=drive.missed=0;
+        drive.count=drive.total=drive.one=drive.two=drive.worst=0;
+        drive.peakGpu=0;
+    }
+}
+void diagDriveFrame(unsigned frame,unsigned attempt,float priorGpuMs,float priorCommandMs,bool viewChanged)
+{
+    if (drive.attempt!=attempt) driveLine();
+    else if (attempt && paceVblanks && frame) {
+        if (!drive.count) drive.first=frame-1;
+        drive.last=frame;
+        drive.count++;
+        drive.total+=paceVblanks;
+        drive.one+=paceVblanks==1;
+        drive.two+=paceVblanks==2;
+        drive.lock1+=paceLock==1;
+        drive.lock2+=paceLock==2;
+        drive.missed+=paceLock && paceVblanks>paceLock;
+        /* Work for one submission, independent of how the governor paced it.
+         * Count budgets separately from actual missed display intervals. */
+        if (paceLock && priorCommandMs>=0 && priorGpuMs>=0) {
+            const float pair=priorCommandMs+priorGpuMs;
+            drive.pairs++;
+            drive.pairSum+=pair;
+            drive.overOne+=pair>1000.0f/59.83f;
+            drive.overTwo+=pair>2000.0f/59.83f;
+        }
+        if (paceVblanks>drive.worst || (paceVblanks==drive.worst && priorGpuMs>drive.worstGpu)) {
+            drive.worst=paceVblanks;drive.worstFrame=frame-1;
+            drive.worstLock=paceLock;drive.worstGpu=priorGpuMs;
+            drive.worstCommand=priorCommandMs;
+            drive.worstWork=paceLock && paceWorkMs>0 ? paceWorkMs : -1.0f;
+            drive.draws=roadDraws;drive.tris=roadTris;drive.binds=roadBinds;
+        }
+        if (priorGpuMs>drive.peakGpu) drive.peakGpu=priorGpuMs;
+    }
+    /* This interval still belongs to the outgoing view. The current
+     * submission's counters go with the NEXT interval, even at a switch. */
+    if (viewChanged) driveLine();
+    drive.attempt=attempt;
+    roadDraws=frDraws;roadTris=frTris;roadBinds=frBinds;
+}
+
 static void perfLine(void)
 {
+    driveLine();
     const double n=perfFrames?perfFrames:1,g=perfSampleFrames?perfSampleFrames:1;
     logWithFlush(LOG_BUFFERED,"PERF frames=%u | sub ms avg/max (CPU command recording): clear+sky=%.2f/%.2f city=%.2f/%.2f cars=%.2f/%.2f hl+win+opp=%.2f/%.2f transp=%.2f/%.2f dash=%.2f/%.2f tail=%.2f/%.2f"
         " | 3D-scene per frame (excludes dashboard/citro2d): draws=%.0f(max %.0f) tris=%.0f(max %.0f) texbinds=%.0f | gpu drawing=%.2f/%.2f proc=%.2f/%.2f"
@@ -471,6 +580,13 @@ static void perfLine(void)
     for (int i=0;i<DIAG_SUB_COUNT;i++) subSum[i]=subMax[i]=0;
     perfFrames=perfSampleFrames=0;perfDraws=perfTris=perfBinds=perfDrawsMax=perfTrisMax=0;
     gpuDrawSum=gpuDrawMax=gpuProcSum=gpuProcMax=0;memset(vbl,0,sizeof vbl);linMinWindow=~0ul;
+}
+static void finishRaceSamples(void)
+{
+    if (perfFrames) perfLine();
+    drive.attempt=0;
+    for (int i=0;i<DIAG_STAGE_COUNT;i++) stageSum[i]=stageMax[i]=0;
+    stageFrames=0;physSum=physMax=0;physCount=0;
 }
 void diagFrameBegin(void){frameStartTick=svcGetSystemTick();stageTick[0]=frameStartTick;frDraws=frTris=frBinds=0;for (int i=0;i<DIAG_SUB_COUNT;i++) subFrame[i]=0;}
 void diagProgress(void){__atomic_add_fetch(&progressSequence,1,__ATOMIC_RELEASE);}
@@ -588,7 +704,7 @@ void diagReport(const char *reason)
     report->procGpu=lastProcGpu;
     report->cmdPeak=peakCmd;
     diagPhysicsTotals(&report->physicsTicks,&report->physicsAvg,&report->physicsMax);
-    report->appFreeKiB=(unsigned long)(osGetMemRegionFree(MEMREGION_APPLICATION)/1024);
+    diagAppFree(report->appFree,true);
     report->linearFreeKiB=(unsigned long)(linearSpaceFree()/1024);
     report->heapUsedKiB=mallinfo().uordblks/1024;
     /* The main thread owns the log ring. The watchdog can take a read-only copy. */
@@ -612,7 +728,7 @@ static bool writeManualReport(ManualReport *report)
         report->stageAvg[DIAG_STAGE_PREP],report->stageAvg[DIAG_STAGE_BEGIN_WAIT],report->stageAvg[DIAG_STAGE_DRAW],
         report->stageAvg[DIAG_STAGE_SUBMIT],report->stageAvg[DIAG_STAGE_SERVICES],report->beginFailures,report->failedWaitMs,report->queueSample);
     fprintf(f,"physics: ticks=%llu avg=%.4f ms max=%.4f ms (vehicleSimTick, whole run)\n",report->physicsTicks,report->physicsAvg,report->physicsMax);
-    fprintf(f,"memory: app_free=%lu KiB linear_free=%lu KiB heap_used=%d KiB\nlast log lines:\n",report->appFreeKiB,report->linearFreeKiB,report->heapUsedKiB);
+    fprintf(f,"memory: app_free=%s linear_free=%lu KiB heap_used=%d KiB\nlast log lines:\n",report->appFree,report->linearFreeKiB,report->heapUsedKiB);
     for (unsigned i=0;i<report->tailCount;i++) fprintf(f,"  %s\n",report->tail[i]);
     fputs("\nSend this file with msr.log, msr.previous.log and any msr-crash.txt / msr-stall.txt from the same folder.\n",f);
     bool ok=fflush(f)==0 && !ferror(f);

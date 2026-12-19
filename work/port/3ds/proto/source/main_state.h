@@ -196,7 +196,11 @@ typedef struct {
 	 * D-pad up diagnostics overlay */
 	unsigned frames;
 	float fpsTime, hudTime;
+	bool livePanel;
+	u64 markUntil;
+	DashTrace frameTrace;
 	bool overlay;
+	unsigned *nightLift;   /* session preference, NULL outside interactive night races */
 } RaceCtx;
 /* One frame's pad and touch input. */
 typedef struct {
@@ -352,6 +356,7 @@ const char *collisionGridError(CollisionLoadResult result);
 void observeQaReplayTick(QaReplaySector *s,const DriveReplaySimObservation *observation, VehicleSimPad pad,float before,float after);
 void logQaReplaySector(const QaReplaySector *s,unsigned attempt,unsigned crossing,float exitSpeed);
 const char *loadRaceAssets(AssetConfig *assets,const char *baseRoot,bool frontend,const char *circuit, const CityDate *rtc,char *sceneRoot,char *vehicleRoot,size_t rootSize);
+const char *loadRaceRoof(AssetConfig *assets,const char *circuit,bool wet,char *vehicleRoot,size_t rootSize);
 bool chapterPacketIdentity(const EventSetup *setup,const MenusLaunch *launch);
 bool chapterPacketRules(const EventConfig *config,const MenusLaunch *launch);
 void raceLogRenderTotals(const RaceTotals *t);

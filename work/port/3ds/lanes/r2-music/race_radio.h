@@ -34,6 +34,7 @@ typedef struct {
     bool cdConfigured;
     bool cdMode;
     bool stereoPreview;
+    bool menuPlayer;              /* Options owns the music voices, no race effects or exit fade */
     AudioCdSettings cdInitCfg;
     AudioCdPlayer cd;
 } RaceRadio;
@@ -48,6 +49,9 @@ void raceRadioSetConditions(RaceRadio *radio, const char *circuit, bool night, u
  * <archive>station.txt enables the radio. The station is the circuit's district, except: <archive>station_override.txt
  * (0..2) forces one, and so does a station.txt edited to 1 or 2 (packs are built with 0). */
 bool raceRadioStart(RaceRadio *radio, const char *circuitRoot, const char *archiveRoot, uint32_t seed);
+bool raceRadioPlayerAvailable(const char *root, const char *archiveRoot);
+bool raceRadioStartPlayer(RaceRadio *radio, const char *root, const char *archiveRoot, uint32_t seed);
+void raceRadioStereoAction(RaceRadio *radio, AudioStereoAction action);
 /* raceRadioUpdate's paused argument for the in-session menu on screen. The pause menu, its quit confirm and everything after
  * an abandoned race mute (E3-14). Retail E3-15 (qa/evidence/E3c-menu-vol-reception-cd.md section 2): opening the in-race pause
  * page after finish (page 5) mutes and skips the exit ramp; Results itself runs in the frontend after exit. In the port,

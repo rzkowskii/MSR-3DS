@@ -1,0 +1,10 @@
+*.command text eol=lf
+*.desktop text eol=lf
+*.sh text eol=lf
+*.cmd text eol=crlf
+*.program binary
+*.dll binary
+*.dylib binary
+*.so binary
+*.3dsx binary
+*.smdh binary

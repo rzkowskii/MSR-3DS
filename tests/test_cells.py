@@ -47,7 +47,7 @@ class VisibilityTests(unittest.TestCase):
                                              ["a", "b", "c"], {"a": 32, "b": 8, "c": 1}),
                          [1, 0, 255])
 
-    @unittest.skipUnless(shutil.which("cc"), "A C compiler is needed for texture priority sampling")
+    @unittest.skipUnless(cells.msr_native.host() or shutil.which("cc"), "requires native converters")
     def test_occlusion(self):
         camera = array.array("f", [0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 1, 0])
         # A nearer triangle fills the same view as the farther triangle.

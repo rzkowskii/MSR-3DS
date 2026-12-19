@@ -77,6 +77,7 @@ typedef struct {
 	SavesGuardState guard;     /* An unread profile allows only first-save creation. */
 	bool saveBlocked;
 	bool dirty;                /* RAM profile newer than the card */
+	bool writing;              /* synchronous in-flight guard, including the final step hook */
 	bool saveAttempted;
 	const char *notice;        /* one line for the frontend, NULL when nothing to say */
 	/* F1: another catalog's save was renamed to <name>.old<asideSet>, and/or this catalog's
@@ -166,6 +167,10 @@ void fsessProgressLine(const FsessStore *s, const MenusFlow *flow, char *out, si
  * bests are retained independently. recordStored reports whether this attempt
  * wrote the original-layout race record in RAM, when supplied. */
 SavesResult fsessCommitResult(FsessStore *s, const FsessResult *r, MenusFlow *flow, bool *recordStored);
+/* D35: -1 keeps the explicit pack row when there is no matching garage record. */
+int fsessRaceRoof(const FsessStore *s, const MenusFlow *f, const char *carId, bool wet, bool night);
+/* E74: window tint for the vehicle actually being loaded. */
+int fsessRaceWindows(const FsessStore *s, const MenusFlow *f, const char *carId);
 /* CAR CHALLENGE has its own results path and commit (0x8c0c35dc mode 8, qa/evidence/E10). */
 /* Entry 0x8c052594: the empty garage slot reserved for the car (the current one
  * when empty, else the next empty one), -1 when the garage is full. */
@@ -188,7 +193,9 @@ SavesResult fsessCommitCarChallenge(FsessStore *s, const FsessCarChallenge *c, b
  * gives the player the new car or their own back, and sets the result page line. */
 SavesResult fsessFinishCarChallenge(FsessStore *s, MenusFlow *flow, bool completed, int32_t bestLapMs,
                                     float distance, bool *earned);
-/* Write now (HOME "SAVE GAME" or a retry). */
+/* Single-player autosave. A clean session is a no-op. Held profiles stay in RAM. */
+SavesResult fsessSaveIfDirty(FsessStore *s);
+/* Write now (HOME "SAVE GAME" or a retry), even if the profile is clean. */
 SavesResult fsessSaveNow(FsessStore *s);
 /* CREATE A NEW GAME: a new profile in RAM, as a first start makes one, without reading the card.
  * The console language is kept. The profile is held (not written) until `held` is cleared. */

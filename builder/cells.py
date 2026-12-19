@@ -21,6 +21,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / 'work/scripts'))
+import msr_native
 from catalogue import routes
 import area_collision
 import world_materials
@@ -257,7 +259,10 @@ def encode_cells(cells, mesh_fnv, materials_crc, ranks):
 # ---------------------------------------------------------------- VRAM rank
 
 def build_kernel(folder):
-    # Compile for the host. The native code never reads paths or disc sectors.
+    native = msr_native.library()
+    if native:
+        return str(native)
+    # Compile locally for other architectures.
     library = Path(folder) / ('city_coverage.dylib' if sys.platform == 'darwin' else 'city_coverage.so')
     subprocess.run(['cc', '-std=c11', '-O2', '-ffp-contract=off', '-shared', '-fPIC',
                     str(HERE / 'city_coverage.c'), '-lm', '-o', str(library)], check=True, timeout=60)

@@ -9,6 +9,7 @@
 
 /* effects/lights_day.bin + light_day.tex, or lights_night.bin + light_night.tex and light_night_bar.tex. circuitRoot ends in '/'. */
 bool effectsLightsLoad(const char *circuitRoot, bool night);
+void effectsLightsPlaceVram(void);
 void effectsLightsUnload(void);
 /* Active main-view focal lengths in original 640x480 pixels (0 = default 480 / 432). */
 void effectsLightsSetLens(float focalX, float focalY);

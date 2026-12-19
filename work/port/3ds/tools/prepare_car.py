@@ -20,7 +20,7 @@ from vehicle_plate import write_plate
 from car_paint import remap,read_colours
 from carpose_parts import WHEEL_NAMES,rebased_origin,wheel_radius
 from prepare_car_params import car_sections,check_async_model
-from contact_body_asset import packet as body_packet
+from contact_body_asset import packet as body_packet, race_packet
 sys.path.insert(0,str(Path(__file__).resolve().parents[3]/'scripts'))
 import pica_tex
 
@@ -29,6 +29,7 @@ ap.add_argument('model',type=Path);ap.add_argument('pack',type=Path)
 ap.add_argument('--cars-ini',type=Path,required=True,help='decoded owner FRONTEND/CARS.INI')
 ap.add_argument('--car-id',default='ASTRA_SPORT')
 ap.add_argument('--paint-name',help='owner paint definition name; default first listed colour')
+ap.add_argument('--game-cars',type=Path,help='matching GAME/CARS race container for the collision hull (D36)')
 ap.add_argument('--check-source-model',action='store_true',
                 help='require a retail ASYNC filename matching the selected car model')
 ap.add_argument('--plate-part',choices=('NP','NP2'),default='NP',
@@ -43,6 +44,8 @@ if args.check_source_model:
     check_async_model(car,args.car_id,args.model,
                       ('HRD_CTH','HRD_FEC','SFT_CTH','SFT_FEC','NRM_CTH','NRM_FEC',
                        'HRD_RAC','SFT_RAC','NRM_RAC'))
+if args.game_cars and args.game_cars.name!=args.model.name.rsplit('_',1)[0]:
+    raise ValueError('race container and visual model name or roof differ')
 data=args.model.read_bytes();model=decode(data)
 colours=read_colours(cars,args.car_id)
 paint=next((c for c in colours if c[0]==args.paint_name),None) if args.paint_name else colours[0]
@@ -194,7 +197,7 @@ def write_surfaces(surface_groups, mesh, lighting, materials):
             light_corners.append(struct.pack('<I2f',normal_id,u,v))
     (args.pack/lighting).write_bytes(
         struct.pack('<4sHHII',b'MSVL',uv_version,12,len(light_corners),0)+b''.join(light_corners))
-    (args.pack/materials).write_text('MSRM3\n'+''.join(lines))
+    (args.pack/materials).write_text('MSRM3\n'+''.join(lines), encoding='utf-8', newline='\n')
     return ranges
 
 
@@ -204,7 +207,7 @@ if steering_parts:
     write_surfaces(steering_groups,'models/vehicle_steering.msh','models/vehicle_steering_lighting.bin',
                    'models/vehicle_steering_materials.txt')
     cx,cy,cz=steering_parts[0]['centre']
-    (args.pack/'models/vehicle_steering_pivot.txt').write_text('%.9g %.9g %.9g\n'%(-cx,cy-low,-cz))
+    (args.pack/'models/vehicle_steering_pivot.txt').write_text('%.9g %.9g %.9g\n'%(-cx,cy-low,-cz), encoding='utf-8', newline='\n')
 if lamp_groups:
     if len(lamp_groups)>32 or sum(3*len(triangles) for triangles in lamp_groups.values())>60000:
         raise ValueError('vehicle lamps exceed runtime material or lighting corner capacity')
@@ -214,7 +217,7 @@ if lamp_groups:
     for index,lamp in enumerate(lamps,start=lamp_first):
         if index in lamp_ranges:
             rows.append('%s %d %d\n'%(lamp['name'],*lamp_ranges[index]))
-    (args.pack/'models/vehicle_lamps_parts.txt').write_text(''.join(rows),encoding='ascii')
+    (args.pack/'models/vehicle_lamps_parts.txt').write_text(''.join(rows),encoding='ascii',newline='\n')
 if interior_groups:
     if len(interior_groups)>128 or sum(3*len(triangles) for triangles in interior_groups.values())>60000:
         raise ValueError('vehicle interior exceeds runtime material or lighting corner capacity')
@@ -224,7 +227,7 @@ if interior_groups:
     for index,part in enumerate(interior_parts,start=interior_first):
         cx,cy,cz=part['centre']
         rows.append('%s %d %d %.9g %.9g %.9g\n'%(part['name'],*interior_ranges[index],-cx,cy-low,-cz))
-    (args.pack/'models/vehicle_interior_parts.txt').write_text(''.join(rows),encoding='ascii')
+    (args.pack/'models/vehicle_interior_parts.txt').write_text(''.join(rows),encoding='ascii',newline='\n')
 part_lines=[]
 for index,p in enumerate(parts):
     cx,cy,cz=p['centre'];first,count=ranges[index]
@@ -244,13 +247,15 @@ for index,p in enumerate(parts):
                 radius=wheel_radii[wheel]
     part_lines.append('%d %d %.9g %.9g %.9g %.9g %d %d\n'%
         (first,count,*origin,radius,front,slot))
-(args.pack/'car_parts.txt').write_text('MSRP2\n'+''.join(part_lines))
-(args.pack/'selected_body.bin').write_bytes(body_packet(data,(args.pack/'models/vehicle_source.msh').read_bytes()))
-(args.pack/'vehicle_paint_slot.txt').write_text(f'{colours.index(paint)}\n',encoding='ascii')
-(args.pack/'vehicle_paint_name.txt').write_text(paint[0]+'\n',encoding='utf-8')
+(args.pack/'car_parts.txt').write_text('MSRP2\n'+''.join(part_lines), encoding='utf-8', newline='\n')
+mesh=(args.pack/'models/vehicle_source.msh').read_bytes()
+body=race_packet(args.game_cars.read_bytes(),mesh) if args.game_cars else body_packet(data,mesh)
+(args.pack/'selected_body.bin').write_bytes(body)
+(args.pack/'vehicle_paint_slot.txt').write_text(f'{colours.index(paint)}\n',encoding='ascii',newline='\n')
+(args.pack/'vehicle_paint_name.txt').write_text(paint[0]+'\n',encoding='utf-8',newline='\n')
 plate_used=args.plate_part if plates else 'none'
 (args.pack/'vehicle_source.txt').write_text(
-    f'{hashlib.sha256(data).hexdigest()} {plate_used}\n{driver_mount_record(data)}\n',encoding='ascii')
+    f'{hashlib.sha256(data).hexdigest()} {plate_used}\n{driver_mount_record(data)}\n',encoding='ascii',newline='\n')
 print('%d selected parts, %d material batches, %d source triangles'%(len(parts),len(groups),corner_count//3))
 print('owner paint definition: '+paint[0])
 print('body attachment: '+(args.plate_part if plates else 'none in source model'))

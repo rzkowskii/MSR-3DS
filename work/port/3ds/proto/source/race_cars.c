@@ -280,6 +280,25 @@ int raceCarsTick(RaceCars *rc, const CollisionGrid *grid, const VehicleSimInput 
     }
     if (rc->brain) aiRaceTickOrder(rc);
     int r = collide(rc, grid);
-    if (!r && rc->brain) aiRaceTickEnd(rc);
+    if (!r && rc->brain) {
+        aiRaceTickEnd(rc);
+        if (!rc->goTick && aiRaceStarted(rc)) rc->goTick = rc->ticks;
+        /* The solver imports the X/Z displacement in metres per tick. Track
+         * the peak here so a short spike between log windows is not lost. */
+        for (int i = 0; i < rc->count; i++) {
+            if (!rc->car[i].live) continue;
+            const VehicleSim *sim = rc->car[i].sim;
+            if (sim->running && !rc->firstRunningTick) rc->firstRunningTick = rc->ticks;
+            float x, z;
+            memcpy(&x, sim->car + 0x40, 4);
+            memcpy(&z, sim->car + 0x48, 4);
+            float step = x*x + z*z;
+            if (step > rc->peakStepSquared) {
+                rc->peakStepSquared = step;
+                rc->peakTick = rc->ticks;
+                rc->peakSlot = (unsigned)i;
+            }
+        }
+    }
     return r;
 }

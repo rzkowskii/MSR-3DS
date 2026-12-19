@@ -1,11 +1,14 @@
 /* render_frame.c: see render_frame.h. */
 #ifdef __3DS__
 #include "render_vram.h"
+#include "render_lens.h"
 #include "render_frame.h"
+#include "handheld.h"
 #include "camera_3ds.h"
 #include "camera_race.h"
 #include "car_pose.h"
 #include "effects_world.h"
+#include "effects_draw.h"
 #include "fog_race.h"
 #include "gpuprobe.h"
 #include "idle_shader.h"
@@ -50,11 +53,13 @@ static FrameStats stats;
 static C3D_Mtx view;
 static float eyeScale;
 static bool tryCommandListOnly, commandListOnly, scissored;
-static bool wide;                        /* this race's target is 800x240 (wide.txt) */
+static bool wide;                        /* this race's target is 800x240 */
 static float effectsHalfW = 400.0f;      /* D14 5:3 canvas half-width (800/2) for effects focalX; 320 for 4:3 qa_campose */
 /* Presentation (render_pace.h). The cost of a frame is the CPU time outside FrameBegin and FrameEnd, which wait, or
  * the GPU's time for it, whichever is larger. */
 static RenderPace pace;
+static DashPace dashPace;
+static unsigned dashPeriod;
 static bool paceNoBlend;
 static u32 openVblank;
 static unsigned lastVblanks;
@@ -69,8 +74,18 @@ static struct {
 	u32 edgeScanVb, edgeTickVb;
 	float prevWheelSteer, edgeBaseSteer;
 } p14Probe;
-/* The city's visible and sorted lists of one camera, as a worker job (render_worker.h). From renderFramePrepare to the
- * wait in renderFrameDraw the job owns render_city's lists; the sky and mirror draws read only what the load set. */
+/* Queue the rear view first. After its ticket the main thread can draw it while the worker
+ * owns the main camera lists. Only the main thread writes either GPU buffer. */
+static CamMirrorView rear;
+static bool rearShown;
+static unsigned rearTicket;
+
+static void selectMirror(void *unused)
+{
+	(void)unused;
+	renderCityPrepareMirror(&rear.view,&rear.lens,rear.eye);
+}
+
 static struct { C3D_Mtx projection, view; C3D_FVec eye, at; float eyeScale; bool drawScene, twoSided, frontOrder; CityViewer who; } selection;
 static unsigned selectionTicket;
 static const char *workerNote;   /* logged with the first frame */
@@ -89,11 +104,15 @@ static float tickMs(u64 ticks)
 
 void renderFramePaceStart(bool measuring,const RenderExpFile *exp)
 {
-	PaceMode mode=measuring ? PACE_OFF : PACE_AUTO;
+	bool newModel=false;
+	if (R_FAILED(APT_CheckNew3DS(&newModel))) newModel=false;
+	PaceMode mode=paceDefault(measuring,newModel);
 	if (exp->paceSet) mode=exp->pace;
 	const char *host=getenv("MSR_HOST_PACE");   /* host harness; the console has no environment */
 	if (host && *host) paceParse(host,&mode);
 	paceInit(&pace,mode);
+	dashPace=(DashPace){0};
+	dashPeriod=measuring || mode==PACE_OFF ? 0u : newModel ? 2u : 4u;
 	lateSync=exp->latesync;
 	lateHeld=false;
 	paceNoBlend=exp->noblend;
@@ -105,7 +124,20 @@ void renderFramePaceStart(bool measuring,const RenderExpFile *exp)
 	const bool second=!exp->noworker && renderWorkerStart();
 	workerNote=second ? "core2" : exp->noworker ? "main (render_exp.txt noworker)" : "main (no second core)";
 	if (mode!=PACE_OFF)
-		diagLog("PACE start mode=%s interval=%u blend=%u",paceName(mode),pace.interval,(unsigned)!paceNoBlend);
+		diagLog("PACE start mode=%s interval=%u blend=%u model=%s bottom_vblanks=%u",
+		        paceName(mode),pace.interval,(unsigned)!paceNoBlend,newModel ? "new" : "original",paceDashPeriod(dashPeriod,pace.interval));
+}
+
+bool renderFrameRefreshBottom(bool dirty)
+{
+	return paceDashboard(&dashPace,C3D_FrameCounter(0),paceDashPeriod(dashPeriod,pace.interval),dirty);
+}
+
+unsigned renderFrameInputVblanks(void)
+{
+	if (pace.mode==PACE_OFF) return 1;
+	/* First frame or resync after HOME: use the target interval. */
+	return lastVblanks && lastVblanks<=6 ? lastVblanks : pace.interval;
 }
 
 bool renderFrameBlends(void)
@@ -174,21 +206,36 @@ void renderFrameReset(void)
 	closedTick=0;
 }
 
-/* The option: wide.txt starting with '1', as mirror.txt. libctru: wide mode does not work on the Old 2DS. */
-static bool wideRequested(void)
+/* Keep wide.txt as the launch default, including older playtest setups. */
+bool renderFrameWantsWide(void)
 {
+	const HandheldPrefs *prefs=handheldSession();
+	if (prefs->screenSet) return prefs->wide;
 	FILE *f=fopen(WIDE_FILE,"rb");
 	if (!f) return false;
 	const int first=fgetc(f);
 	fclose(f);
-	if (first!='1') return false;
+	return first=='1';
+}
+
+/* libctru cannot select wide mode on an original 2DS. Fail closed if
+ * the model service is unavailable, even after a menu selection. */
+bool renderFrameWideSupported(void)
+{
 	u8 model=CFG_MODEL_2DS;
 	if (R_SUCCEEDED(cfguInit())) {
 		if (R_FAILED(CFGU_GetSystemModel(&model))) model=CFG_MODEL_2DS;
 		cfguExit();
 	}
-	if (model==CFG_MODEL_2DS) diagLog("RENDER WIDE refused: this console is an Old 2DS, or its model cannot be read");
 	return model!=CFG_MODEL_2DS;
+}
+
+static bool wideRequested(void)
+{
+	if (!renderFrameWantsWide()) return false;
+	if (renderFrameWideSupported()) return true;
+	diagLog("RENDER WIDE refused: this console is an Old 2DS, or its model cannot be read");
+	return false;
 }
 
 /* Switched as late as possible, so that nothing drawn 400 wide before the first frame is shown as wide. */
@@ -422,14 +469,31 @@ void renderFrameSetFov(float degrees)
 	effectsHalfW=400.0f;
 }
 
-/* Sky, then the player's car, then the city by rank, while video memory lasts. */
+void renderFramePrimeTextures(const RenderExpFile *exp)
+{
+	if (exp->novram) return;
+	/* The main and mirror targets already exist. Leave two MiB, including
+	 * the 300 KiB lower screen, the 256 KiB route target and space for
+	 * weather and headlight textures. The second pass reuses these moves. */
+	renderVramReserve(2u<<20);
+	renderCityPlaceSky();
+	renderCarPlaceVram();
+	renderCityPlaceTextures();
+	renderVramReserve(0);
+	diagLog("RENDER VRAM early linear_free=%lu vram_free=%lu",(unsigned long)linearSpaceFree(),
+	        (unsigned long)vramSpaceFree());
+}
+
+/* Sky, player, small high-coverage effects and the city by rank, while video memory lasts. */
 void renderFramePlaceTextures(const RenderExpFile *exp)
 {
 	if (exp->novram) return;
 	renderCityPlaceSky();
 	renderCarPlaceVram();
+	effectsWorldPlaceVram();
 	renderCityPlaceTextures();
 	renderVramLog();
+	renderCarPrepareRear();
 }
 
 void renderFrameInvalidate(void)
@@ -458,6 +522,11 @@ void renderFramePrepare(const RenderFrame *frame)
 	    .farScale=frame->mirror ? camMirrorBiasScale(camMirrorLowDetail(), 1 + (int)frame->cars.opponentCount) : 1.0f,
 	    .car={frame->cars.player.x,frame->cars.player.drawY+frame->drawDrop,frame->cars.player.z}};
 	selection.frontOrder=frame->exp.frontorder;
+	rearShown=frame->drawScene && !frame->inspectCity && frame->mirror && camMirrorOn();
+	if (rearShown) {
+		camMirrorPrepare(&rear,frame->mirror,frame->drawDrop);
+		rearTicket=renderWorkerRun(selectMirror,NULL);
+	}
 	selectionTicket=renderWorkerRun(selectCity,NULL);
 	renderCarPrepare(&frame->cars,renderFrameShowsCars(frame),&view,frame->eye,eyeScale,opponentPlanes);
 }
@@ -480,25 +549,56 @@ bool renderFrameBegin(const RenderFrame *frame,bool nonBlocking)
 	return true;
 }
 
-bool renderFrameLastTimes(unsigned frameNo,float *queueMs,float *cpuMs)
+bool renderFrameLastTimes(unsigned frameNo,float *queueMs,float *cpuMs,float *commandMs)
 {
 	const bool priorFrameSample=frameNo && !needsHeapFlush;
 	*queueMs=priorFrameSample ? C3D_GetDrawingTime() : 0.0f;
 	*cpuMs=priorFrameSample ? C3D_GetProcessingTime() : 0.0f;
+	/* Read before FrameEnd overwrites drawCpuMs, also in late-sync mode.
+	 * The SDK processing counter can include waits. Never add it to GPU time. */
+	*commandMs=priorFrameSample && pace.mode!=PACE_OFF && closedTick ? drawCpuMs : -1.0f;
 	return priorFrameSample;
+}
+
+/* Lift dark material detail without another draw or an extra colour buffer.
+ * For x in [0,1], y = floor + (k-floor)*x, output = y*(2-y)/(k*(2-k)).
+ * A small offset before the 8-bit multiply keeps deep road shadows above
+ * the LCD black level. Stage 4 normalises white. Leave alpha untouched.
+ * In 8-bit units the two settings use floor/gain 6/166 and 10/217.
+ * The wider input range keeps more dark paint and paving tones distinct.
+ * Stages 0 and 1 belong to the existing material and sky/vehicle passes. */
+static void nightCurve(unsigned level)
+{
+	C3D_TexEnv *scale=C3D_GetTexEnv(2), *curve=C3D_GetTexEnv(3), *finish=C3D_GetTexEnv(4);
+	C3D_TexEnvInit(scale);
+	C3D_TexEnvInit(curve);
+	C3D_TexEnvInit(finish);
+	if (!level) return;
+	C3D_TexEnvSrc(scale,C3D_RGB,GPU_PREVIOUS,GPU_CONSTANT,GPU_CONSTANT);
+	C3D_TexEnvOpRgb(scale,GPU_TEVOP_RGB_SRC_COLOR,GPU_TEVOP_RGB_SRC_COLOR,GPU_TEVOP_RGB_SRC_ALPHA);
+	C3D_TexEnvColor(scale,level==1 ? 0x06a6a6a6u : 0x0ad9d9d9u);
+	C3D_TexEnvFunc(scale,C3D_RGB,GPU_MULTIPLY_ADD);
+	C3D_TexEnvSrc(curve,C3D_RGB,GPU_PREVIOUS,GPU_PREVIOUS,GPU_PREVIOUS);
+	C3D_TexEnvOpRgb(curve,GPU_TEVOP_RGB_ONE_MINUS_SRC_COLOR,GPU_TEVOP_RGB_SRC_COLOR,GPU_TEVOP_RGB_SRC_COLOR);
+	C3D_TexEnvFunc(curve,C3D_RGB,GPU_MULTIPLY_ADD);
+	C3D_TexEnvSrc(finish,C3D_RGB,GPU_PREVIOUS,GPU_CONSTANT,GPU_PREVIOUS);
+	C3D_TexEnvColor(finish,level==1 ? 0x1e1e1eu : 0x030303u);
+	C3D_TexEnvFunc(finish,C3D_RGB,GPU_MULTIPLY_ADD);
 }
 
 /* Rear-mirror pass, called by camera_3ds.c with its own camera: sky, opaque city and opponents.
  * Transparent city surfaces are not drawn in the mirror yet. */
-static void drawMirrorWorld(const C3D_Mtx *mirrorView,const C3D_Mtx *lens,const C3D_Mtx *skyLens,C3D_FVec eye,C3D_FVec at,void *user)
+static void drawMirrorWorld(const C3D_Mtx *mirrorView,const C3D_Mtx *lens,const C3D_Mtx *skyLens,C3D_FVec eye,void *user)
 {
 	const RenderFrame *frame=user;
 	/* Read only load-time city flags here: core 2 may still be writing visibleOpaque* in renderCityPrepare. */
 	const bool cityReady=renderCityReady(), cityFogged=renderCityFogged();
 	const float mirrorFar=fogRaceFarClip()*0.4f;   /* 0x8c01d292: [0x8c109ffc] = 0.4 */
+	if (frame->nightLift) nightCurve(frame->nightLift);
 	renderCityBindMirrorFog(true);
-	renderCityDrawMirror(&rs,mirrorView,lens,skyLens,eye,at,!frame->exp.skynodepth);
-	renderCarDrawMirror(&rs,mirrorView,&frame->cars,eye,frame->fogLevel,frame->exp.nocull,cityFogged,mirrorFar,
+	renderCityDrawMirror(&rs,mirrorView,lens,skyLens,!frame->exp.skynodepth,commandListOnly);
+	if (frame->nightLift) nightCurve(0);
+	renderCarDrawMirror(&rs,mirrorView,lens,&frame->cars,eye,frame->fogLevel,frame->exp.nocull,cityFogged,mirrorFar,
 	                    &commandListOnly);
 	if (cityReady && frame->cityDriving) {
 		C3D_SetAttrInfo(&rs.attrs);
@@ -606,13 +706,14 @@ void renderFrameDraw(const RenderFrame *frame,RenderCarSubmit *submit)
 	/* Into its own target, before the main one is drawn. Original PVR background clear plane is _DAT_8c4b1b14
 	 * (active fog RGB in a race, 0 outside: 0x8c02a93e -> 0x8c02b1a2). */
 	const u32 clearColor=frame->drawScene ? renderCityClearColor() : 0x000000ffu;
-	camMirrorDraw(frame->drawScene && !frame->inspectCity && frame->mirror,
-	              frame->mirror,frame->drawDrop,clearColor,drawMirrorWorld,(void *)frame);
+	if (rearShown) renderWorkerWait(rearTicket);
+	camMirrorDraw(rearShown ? &rear : NULL,clearColor,commandListOnly,drawMirrorWorld,(void *)frame);
 	C3D_RenderTargetClear(target, C3D_CLEAR_ALL, clearColor, 0);
 	C3D_FrameDrawOn(target);
 	renderCarLightOpponents();   /* after the mirror, which draws the opponents as last lit */
 	if (scissored) C3D_SetScissor(GPU_SCISSOR_NORMAL,60,wide?200:100,180,wide?600:300);   /* top screen is 240x400 (wide: 800) in framebuffer order: centre half of each axis */
 	C3D_FVUnifSet(GPU_VERTEX_SHADER,rs.locUvScale,1.0f/64,1.0f/64,1.0f/64,1.0f/64);
+	const unsigned lift=frame->drawScene ? frame->nightLift : 0;
 	const bool horizonSharedDepth=frame->drawScene && renderCityHorizonReady() && activeFar>=RENDER_SELECT_FAR;
 	if (frame->drawScene) {
 		/* One line per change of the Sky draw mode (not per frame). */
@@ -635,24 +736,25 @@ void renderFrameDraw(const RenderFrame *frame,RenderCarSubmit *submit)
 			/* Fallback when the main far plane is shorter than Horizon (night scenes without cells, noselect, far300..600):
 			 * draw Sky and Horizon depth-tested together on the far lens, then flush and clear only depth before the city. */
 			renderCityDrawHorizonFallback(&rs,&horizonProjection,&view,&frame->exp);
-			C3D_FrameSplit(0);
+			C3D_FrameSplit(commandListOnly ? GX_CMDLIST_FLUSH : 0);
 			C3D_RenderTargetClear(target,C3D_CLEAR_DEPTH,0,0);
 			C3D_FrameDrawOn(target);
 			if (scissored) C3D_SetScissor(GPU_SCISSOR_NORMAL,60,wide?200:100,180,wide?600:300);
 		}
 		diagSub(DIAG_SUB_SKY);
 	}
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, rs.locProjection, &rs.projection);
+	renderSetProjection(rs.locProjection, &rs.projection);
 
 	setFlatEnv();
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, rs.locModelView, &view);
+	renderSetModelView(rs.locModelView, &view);
 	if (drawCourse) renderCourseDrawGround();
 
 	/* The city lists are needed from here. */
 	renderWorkerWait(selectionTicket);
 	renderCityCountFrame(frame->drawScene);
 	const CityInfo cityInfo=renderCityInfo();
-	if (frame->drawScene) renderCityDrawOpaque(&frame->exp,frame->cityCutoutRef);
+	if (lift) nightCurve(lift);
+	if (frame->drawScene) renderCityDrawOpaque(&frame->exp,frame->cityCutoutRef,commandListOnly);
 
 	if (drawCourse) renderCourseDrawSign();
 	diagSub(DIAG_SUB_CITY);
@@ -661,29 +763,46 @@ void renderFrameDraw(const RenderFrame *frame,RenderCarSubmit *submit)
 		 * Original 0x8c0764f0 -> 0x8c093bb4(0, Sky/Horizon): Sky writes depth in world space so Horizon faces
 		 * beyond the 2250 m Sky dome are occluded behind Sky while closer Horizon faces draw in front.
 		 * Drawing Sky after City Opaque also rejects city-covered Sky fragments in early-Z. */
-		if (!frame->exp.skynodepth) renderCityDrawSky(&rs,&rs.projection,frame->eye,frame->at,frame->up,true);
+		if (!frame->exp.skynodepth) {
+			if (lift) nightCurve(0);
+			renderCityDrawSky(&rs,&rs.projection,frame->eye,frame->at,frame->up,true);
+			if (lift) nightCurve(lift);
+		}
 		renderCityDrawHorizonOpaque(&rs,&view,&frame->exp);
 		diagSub(DIAG_SUB_SKY);
 	}
 	if (drawOwnCar) renderCarDrawPlayer(&rs,&frame->cars,frame->drawScene,frame->vehicleView,frame->checkWheels,
 	                                    frame->exp.nocull,frame->drawScene && cityInfo.fogged,&commandListOnly,submit);
 	diagSub(DIAG_SUB_CARS);
-	if (frame->drawScene && drawOwnCar) renderCarDrawEffects(&rs,&frame->cars,frame->eye,&commandListOnly);
-	renderCarDrawOpponents(&rs,frame->eye,frame->fogLevel,frame->exp.nocull,frame->drawScene && cityInfo.fogged,
-	                       &commandListOnly);
+	renderCarDrawOpponents(&rs,frame->exp.nocull,frame->drawScene && cityInfo.fogged,&commandListOnly);
+	/* A black texel must still add nothing in highlights, lights and smoke. */
+	if (lift) nightCurve(0);
 	if (frame->drawScene && cityInfo.ready) {
 		C3D_SetAttrInfo(&rs.attrs);
 		effectsWorldSetLens(effectsHalfW * fabsf(rs.projection.r[1].x), 240.0f * fabsf(rs.projection.r[0].y));
 		effectsWorldDrawOpaque(&view,rs.locModelView,rs.locUvScale,frame->eye,renderFrameFar(),cityInfo.fogged);
 	}
 	if (horizonSharedDepth) renderCityDrawHorizonTransparent(&rs,&view,&frame->exp);
-	if (frame->drawScene) renderCityDrawTransparent(&rs,&view,&frame->exp);
+	if (frame->drawScene) renderCityDrawTransparent(&rs,&view,&frame->exp,commandListOnly);
+	/* E129: glass and highlights test the completed scene depth. Their bias
+	 * must never obscure geometry drawn later, especially lamps and flares. */
+	renderCarDrawOpponentEffects(&rs,frame->eye,frame->fogLevel,frame->exp.nocull,&commandListOnly);
+	if (frame->drawScene && drawOwnCar)
+		renderCarDrawEffects(&rs,&frame->cars,frame->eye,frame->fogLevel,frame->tvCamera,frame->exp.nocull,&commandListOnly);
 	if (frame->drawScene && !frame->inspectCity && frame->cityDriving) {
 		C3D_SetAttrInfo(&rs.attrs);
 		const EffectsPosedCar posed={frame->cars.player.record,frame->posedHalfX,frame->posedHalfZ};
 		effectsWorldDrawDecals(&view,rs.locModelView,rs.locUvScale,frame->eye,frame->drawDrop,frame->ground,
 		                       frame->simPlayer,frame->simOpponents,frame->simPlayer ? NULL : &posed,
 		                       frame->hideOwnCar,frame->fogLevel);
+	}
+	/* FrameSplit queues the earlier commands. FrameEnd runs them all after
+	 * writing back the linear heap, or just the command lists when the
+	 * dynamic ranges have been made visible here. Both views are complete. */
+	if (commandListOnly) {
+		u32 bytes;
+		const EffectVertex *fx=effectsDrawRange(&bytes);
+		if (bytes) flushRenderRange(&commandListOnly,fx,bytes);
 	}
 	camMirrorShow();
 	diagSub(DIAG_SUB_TRANSPARENT);

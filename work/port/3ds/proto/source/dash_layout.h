@@ -15,16 +15,38 @@
 
 typedef struct { float x, y, w, h; } DashRect;
 
-/* Track map: world (x, z) fitted into a rect with uniform scale and centring. +x right, +z up on screen. */
+/* Recent frame intervals, independent of the lower screen refresh rate. */
+enum { DASH_HISTORY = 32 };
+typedef struct { float ms[DASH_HISTORY]; unsigned count, next; } DashTrace;
+void dashTraceFrame(DashTrace *trace, float ms);
+float dashTraceRate(const DashTrace *trace);
+/* Oldest first. Four decimal digits and a separator per interval. */
+enum { DASH_TRACE_TEXT = 5 * DASH_HISTORY + 1 };
+void dashTraceText(const DashTrace *trace, char out[DASH_TRACE_TEXT]);
+DashRect dashMarkRect(void);
+bool dashMarkHit(int tx, int ty);
+
+/* Track map: world (x, z) fitted into a rect. With +z up, +x is left. */
 typedef struct { float scale, offX, offY, minX, minZ; DashRect box; bool valid; } DashMap;
 bool dashMapFit(DashMap *m, const float *xz, unsigned count, unsigned stride, DashRect box, float pad);
 /* Retail SCALE MAP (0x8c049954, 0x8c049aac, settings+0x3320): false = fixed 0.15 px/m cap (scaled to box/75),
  * true = fill box up to 0.50 px/m cap; always bounded by box fit so points never leave box. */
 bool dashMapFitScaled(DashMap *m, const float *xz, unsigned count, unsigned stride, DashRect box, float pad, bool scaleMap);
 void dashMapProject(const DashMap *m, float x, float z, float *sx, float *sy);
+/* At 2x, return the matching marker projection and crop in cached-map pixels. */
+bool dashMapFocus(const DashMap *base, float x, float z, DashMap *view, DashRect *crop);
+/* Projected rival in the map panel. Offscreen rivals point toward the nearest edge at 2x. */
+typedef struct { float x, y; int dx, dy; } DashRivalMarker;
+bool dashRivalMarker(DashRect box, float x, float y, bool zoom, DashRivalMarker *out);
+/* Spread only off-screen arrows, then put the zoom hint clear of all six cars.
+ * Return an empty rectangle if no corner is free. */
+DashRect dashMapArrange(DashRect box, float playerX, float playerY, DashRivalMarker *markers, unsigned count);
+/* Short CARS.INI identifiers, with spaces between words. Empty means use the numbered slot. */
+enum { DASH_RIVAL_NAME = 16 };
+void dashRivalName(const char *ident, char out[DASH_RIVAL_NAME]);
 
 typedef enum {
-    DASH_BTN_PAUSE, DASH_BTN_RESTART, DASH_BTN_CAMERA, DASH_BTN_GEARBOX, DASH_BTN_SOUND, DASH_BTN_DEBUG,
+    DASH_BTN_PAUSE, DASH_BTN_RESTART, DASH_BTN_CAMERA, DASH_BTN_GEARBOX, DASH_BTN_SOUND, DASH_BTN_DEBUG, DASH_BTN_NIGHT, DASH_BTN_LIVE,
     DASH_BTN_COUNT, DASH_BTN_NONE = -1
 } DashButton;
 DashRect dashButtonRect(DashButton b);
@@ -45,12 +67,13 @@ typedef struct { int line; bool item, enabled; int itemIndex; DashRect r; } Dash
 typedef struct {
     DashMenuRow row[DASH_MENU_MAX];
     int count, items, cursorItem;
-    DashRect scrollUp, scrollDown, back;
+    DashRect scrollUp, scrollDown, back, stereo, quick, handheld;
     int helpFrom, helpTo;   /* native layout: view lines [helpFrom, helpTo) are description text for the top screen */
 } DashMenuLayout;
 /* Discard touch targets when the displayed page or selection changes. */
 void dashMenuInvalidate(DashMenuLayout *layout);
-enum { DASH_MENU_NONE = -1, DASH_MENU_UP = -2, DASH_MENU_DOWN = -3, DASH_MENU_BACK = -4 };
+enum { DASH_MENU_NONE = -1, DASH_MENU_UP = -2, DASH_MENU_DOWN = -3, DASH_MENU_BACK = -4, DASH_MENU_STEREO = -5, DASH_MENU_QUICK = -6,
+       DASH_MENU_HANDHELD = -7 };
 void dashMenuLayout(DashMenuLayout *out, const char (*lines)[MENUS_VIEW_COLS + 1], int nlines);
 /* 3DS-native variant: larger touch rows (up to 32 px), a Back button area at the bottom, and the description text
  * after the list left out of the bottom screen (see helpFrom/helpTo) so it can fill the top screen. */

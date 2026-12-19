@@ -76,6 +76,9 @@ typedef struct {
     CarpairsResult last;
     struct AiRaceState *brain;      /* set by aiRaceStart after raceCarsInit, NULL = none */
     unsigned ticks, pairContacts, failures;
+    /* Diagnostics only, including the lead car. Speed includes sideways motion. */
+    unsigned goTick, firstRunningTick, peakTick, peakSlot;
+    float peakStepSquared;
 } RaceCars;
 
 /* Test placement (tools/race_cars_test.c only; a race uses raceCarsGridRetail / raceCarsGridSpread). Slot k (1-based

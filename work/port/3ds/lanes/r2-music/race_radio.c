@@ -88,8 +88,14 @@ void raceRadioConfigureStereo(RaceRadio *radio, const AudioCdSettings *cfg)
     radio->cdConfigured = true;
 }
 
-bool raceRadioStart(RaceRadio *radio, const char *circuitRoot, const char *archiveRoot, uint32_t seed)
+bool raceRadioPlayerAvailable(const char *root, const char *archiveRoot)
 {
+    return readRadioIndex(archiveRoot, "station.txt") >= 0 && readRadioIndex(root, "audio/radio_city.txt") >= 0;
+}
+
+static bool startRadio(RaceRadio *radio, const char *circuitRoot, const char *archiveRoot, uint32_t seed, bool player)
+{
+    radio->menuPlayer = player;
     radio->started = radio->held = radio->ticked = false;
     radio->cdMode = radio->stereoPreview = false;
     radio->live = true;
@@ -123,8 +129,16 @@ bool raceRadioStart(RaceRadio *radio, const char *circuitRoot, const char *archi
         if (!radio->cdMode) radio_audio_set_enabled(&radio->audio, 1);
         radio->started = true;
     }
+    if (player && !radio->started) {
+        radio->live = false;
+        return false;
+    }
     writeIndex(radio, 0);
     enterRace(radio);
+    if (player) {
+        diagLog("AUDIO stereo preview city=%d station=%d level=%u", radio->city, radio->station, radio->level);
+        return true;
+    }
     audioPlayerRaceFadeStart();          /* categories 0..3 fade in from here (T2-audio-settings S-5) */
     diagLog("AUDIO race music=%s level=%u index=%u circuit=\"%s\" city=%d station=%d source=%s night=%d rain=%u",
             radio->started ? (radio->cdMode ? "cd" : "radio") : "stream", radio->level, musicStreamByte(musicLevelIndex(radio->level)), radio->circuit,
@@ -134,6 +148,16 @@ bool raceRadioStart(RaceRadio *radio, const char *circuitRoot, const char *archi
 }
 
 /* frames: 30 Hz game frames the fade took, the last one writing nothing. ms: measured, for the blocking fade-out only. */
+bool raceRadioStart(RaceRadio *radio, const char *circuitRoot, const char *archiveRoot, uint32_t seed)
+{
+    return startRadio(radio, circuitRoot, archiveRoot, seed, false);
+}
+
+bool raceRadioStartPlayer(RaceRadio *radio, const char *root, const char *archiveRoot, uint32_t seed)
+{
+    return startRadio(radio, root, archiveRoot, seed, true);
+}
+
 static void logRamp(const MusicRamp *ramp, const char *what, unsigned level, unsigned frames, uint32_t ms)
 {
     char values[128];
@@ -155,7 +179,7 @@ static void raceTick(RaceRadio *radio)
             radio_audio_frame(&radio->audio);
         }
     }
-    if (!radio->held) audioPlayerRaceFadeTick();
+    if (!radio->menuPlayer && !radio->held) audioPlayerRaceFadeTick();
     if (radio->held || !radio->fadeIn.active) return;
     unsigned index;
     if (musicRampFrame(&radio->fadeIn, MUSIC_RACE_STEPS, &index)) writeIndex(radio, index);
@@ -230,6 +254,15 @@ void raceRadioGetStereoStatus(const RaceRadio *radio, AudioStereoStatus *out)
     out->trackCount = radio->cd.count;
     out->trackId = audioCdCurrentTrack(&radio->cd);
     out->playState = radio->cd.state;
+    if (radio->cdMode && radio->started && out->trackId >= 0 && out->playState != AUDIO_CD_STOPPED) {
+        const RadioVoiceOps *ops = &radio->audio.ops;
+        const uint32_t rate = ops->rate(ops->user, RADIO_CH_A);
+        if (rate) {
+            const uint32_t elapsed = ops->frames(ops->user, RADIO_CH_A) / rate;
+            const uint16_t duration = audioCdTrackDurationSec((uint8_t)out->trackId);
+            out->elapsedSec = elapsed < duration ? (uint16_t)elapsed : duration;
+        }
+    }
 }
 
 void raceRadioSetStereoPreview(RaceRadio *radio, bool active)
@@ -329,6 +362,36 @@ void raceRadioCdChangeCd(RaceRadio *radio, int delta)
     if (audioCdChangeCd(&radio->cd, delta, &act)) applyCdAction(radio, &act);
 }
 
+/* The same transport drives both native control panels. City selection is
+ * only for the Options player. On the road the district chooses the city. */
+void raceRadioStereoAction(RaceRadio *radio, AudioStereoAction action)
+{
+    if (!radio || !radio->live || !radio->started) return;
+    switch (action) {
+    case AUDIO_STEREO_ACT_SEEK_NEXT: raceRadioSeekNext(radio); break;
+    case AUDIO_STEREO_ACT_SEEK_PREV: raceRadioSeekPrev(radio); break;
+    case AUDIO_STEREO_ACT_TO_CD: raceRadioSetCdMode(radio, true); break;
+    case AUDIO_STEREO_ACT_CD_PLAY: raceRadioCdPlay(radio); break;
+    case AUDIO_STEREO_ACT_CD_STOP: raceRadioCdStop(radio); break;
+    case AUDIO_STEREO_ACT_CD_PAUSE: raceRadioCdPause(radio); break;
+    case AUDIO_STEREO_ACT_TRACK_PREV: raceRadioCdPrevTrack(radio); break;
+    case AUDIO_STEREO_ACT_TRACK_NEXT: raceRadioCdNextTrack(radio); break;
+    case AUDIO_STEREO_ACT_CD_PREV: raceRadioCdChangeCd(radio, -1); break;
+    case AUDIO_STEREO_ACT_CD_NEXT: raceRadioCdChangeCd(radio, 1); break;
+    case AUDIO_STEREO_ACT_TO_RADIO: raceRadioSetCdMode(radio, false); break;
+    case AUDIO_STEREO_ACT_CITY_NEXT:
+    case AUDIO_STEREO_ACT_CITY_PREV:
+        if (!radio->menuPlayer || radio->cdMode) break;
+        radio->city = (radio->city + (action == AUDIO_STEREO_ACT_CITY_NEXT ? 1 : 2)) % 3;
+        radio_audio_set_enabled(&radio->audio, 0);
+        radio_audio_select(&radio->audio, radio->city, radio->station);
+        radio_audio_set_enabled(&radio->audio, 1);
+        radio_set_master(&radio->audio.rad, &radio->audio.env, radio->index);
+        break;
+    default: break;
+    }
+}
+
 void raceRadioRestart(RaceRadio *radio)
 {
     if (!radio->live) return;
@@ -369,12 +432,14 @@ static void fadeOut(RaceRadio *radio)
 void raceRadioStop(RaceRadio *radio)
 {
     if (!radio->live) return;
-    if (!radio->ticked || aptShouldClose()) {
+    if (radio->menuPlayer) {
+        diagLog("AUDIO stereo preview closed ticks=%u", (unsigned)radio->ticks);
+    } else if (!radio->ticked || aptShouldClose()) {
         diagLog("AUDIO fade race-out skipped (%s)", radio->ticked ? "app closing" : "race never ran");
     } else if (radio->held || radio->entering) {
         diagLog("AUDIO fade race-out skipped (left from the pause menu) index=%u", radio->index);
     } else fadeOut(radio);
-    diagLog("AUDIO race music end ticks=%u pauses=%u", (unsigned)radio->ticks, (unsigned)radio->holds);
+    if (!radio->menuPlayer) diagLog("AUDIO race music end ticks=%u pauses=%u", (unsigned)radio->ticks, (unsigned)radio->holds);
     if (radio->started) {
         if (radio->cdMode) radio_cd_stop(&radio->audio.rad, &radio->audio.env);
         else radio_audio_set_enabled(&radio->audio, 0);

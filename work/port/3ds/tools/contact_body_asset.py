@@ -38,6 +38,16 @@ def dimensions(data):
     return low,high,centre,extent
 
 
+def race_packet(game_cars,mesh):
+    """D36. Use the same detached race hull as the physics packet, even for showroom graphics."""
+    from prepare_car_params import chain_bounds32, game_cars_level, hull_chain
+    _,level=game_cars_level(game_cars)
+    _,_,centre,extent=chain_bounds32(hull_chain(decode(level)['parts']))
+    if not all(math.isfinite(v) for v in centre+extent) or not .5<extent[0]<16 or not .5<extent[2]<32:
+        raise ValueError('race hull dimensions outside supported range')
+    return struct.pack('<4sIII6f',b'MSCB',1,fnv(mesh),0,*centre,*extent)
+
+
 def packet(model,mesh):
     _,_,centre,extent=dimensions(model)
     return struct.pack('<4sIII6f',b'MSCB',1,fnv(mesh),0,*centre,*extent)

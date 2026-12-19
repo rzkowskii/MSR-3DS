@@ -8,10 +8,12 @@
 #include "audio_cd.h"
 #include "menus_flow.h"
 #include "menus_view.h"
+#include "dash_layout.h"
 
 typedef struct {
     bool open;
     int cursor;
+    bool options;
 } AudioStereoUi;
 
 typedef enum {
@@ -28,7 +30,8 @@ typedef enum {
     AUDIO_STEREO_ACT_TRACK_NEXT,     /* CD row 3 Right */
     AUDIO_STEREO_ACT_CD_PREV,        /* CD row 4 Left */
     AUDIO_STEREO_ACT_CD_NEXT,        /* CD row 4 Right */
-    AUDIO_STEREO_ACT_TO_RADIO        /* CD row 5 -> Radio mode */
+    AUDIO_STEREO_ACT_TO_RADIO,       /* CD row 5 -> Radio mode */
+    AUDIO_STEREO_ACT_CITY_NEXT, AUDIO_STEREO_ACT_CITY_PREV
 } AudioStereoAction;
 
 /* Snapshot of current stereo playback state for rendering the page (populated from RaceRadio). */
@@ -40,13 +43,23 @@ typedef struct {
     uint8_t trackCount;              /* 0..16 */
     int trackId;                     /* 0..26, or -1 if empty */
     AudioCdPlayState playState;
+    uint16_t elapsedSec;             /* decoded playback clock, held while paused */
 } AudioStereoStatus;
 
 void audioStereoOpen(AudioStereoUi *ui);
 void audioStereoClose(AudioStereoUi *ui);
 /* Process one frame of menu buttons (MENUS_BTN_* mask). Returns action for caller to apply to RaceRadio. */
 AudioStereoAction audioStereoStep(AudioStereoUi *ui, bool cdMode, uint32_t pressed);
-/* Format bottom-screen lines for dash3dsDrawMenu. */
+/* The touch surface uses the same rows and actions as the pad. */
+typedef struct {
+    DashRect rect;
+    int row;
+    uint32_t button;
+    const char *label;
+} AudioStereoKey;
+const AudioStereoKey *audioStereoKeys(bool cdMode, unsigned *count);
+AudioStereoAction audioStereoTouch(AudioStereoUi *ui, bool cdMode, int x, int y);
+/* Host-readable rows and the native control panel's two header lines. */
 void audioStereoRender(const AudioStereoUi *ui, const AudioStereoStatus *st, MenusViewLines out);
 
 #endif

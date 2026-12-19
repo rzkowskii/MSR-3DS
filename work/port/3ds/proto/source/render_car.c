@@ -1,7 +1,11 @@
 /* render_car.c: see render_car.h. */
 #ifdef __3DS__
 #include "render_vram.h"
+#include "render_lens.h"
 #include "render_car.h"
+#include "car_atlas.h"
+#include "car_rear.h"
+#include "saves_profile.h"
 #include "render_worker.h"
 #include "ai_cardetail.h"
 #include "camera_3ds.h"
@@ -29,17 +33,25 @@ typedef struct {
 
 /* Everything one car model needs to be drawn: the player's, and one for every different opponent car. */
 typedef struct {
+	CarRearView view;
+	u32 omitted;
+	const u16 *index;
+	MeshRange range[];     /* 0 first = original range, otherwise 1 + offset in index */
+} RearList;
+
+typedef struct {
 	CarMesh mesh;
+	RearList *rear;
 	/* The mesh between its load and loadBodyParts: it is indexed only when the parts are known, because the parts
 	 * that are relit with their own colour must not share a vertex with their neighbours. */
 	CpuMesh source;
 	u16 *sourceLight;
 	VehicleLighting lighting;      /* the source lighting file: directions and uv factor */
-	/* The relit body per vertex: the light indices, and the wheel, disc, caliper and plate spans in vertices. */
-	VehicleLighting vertexLighting;
+	/* Wheels, discs, calipers and plates have flat colours. */
 	LightingSpan partVertices[12], plateVertices;
 	CityBatch batches[CAR_BATCHES];
 	const VehiclePart *batchWheels[CAR_BATCHES];
+	C3D_Tex *atlas,*wheelAtlas;
 	u32 batchRunEnds[CAR_BATCHES]; /* exclusive batch index */
 	u32 batchCount;
 	LightingSpan plateSpan;        /* number plate corners, models/vehicle_plate.txt */
@@ -55,7 +67,7 @@ typedef struct {
 	char dir[ASSET_ROOT_BYTES];    /* an opponent's car folder: equal folders share one body */
 	/* The vertices this model lights: the whole mesh, or the pieces of it a detail level draws. */
 	LightingSpan lit[CAR_LIT_SPANS];
-	unsigned litCount;
+	unsigned litCount, directionalCount;  /* body and night parts precede the flat spans on race models */
 	u8 batchPlate[CAR_BATCHES];    /* detail levels: 1 front plate, 2 rear plate, drawn with the car's own pair */
 	u32 triangles;
 } CarBody;
@@ -80,9 +92,10 @@ typedef struct {
 typedef struct {
 	CarDetail file;
 	CarMesh mesh;
+	C3D_Tex *atlas,*wheelAtlas;
 	CityBatch *batches;            /* the whole table: owns the textures */
 	u32 batchCount;
-	VehicleLighting lighting, vertexLighting;
+	VehicleLighting lighting;
 	CarBody *level[CAR_DETAIL_LEVELS];
 	LampSet lamps;
 	DriverSet driver;
@@ -104,6 +117,8 @@ static const DetailCar *rivalDetail[RACE_CARS_MAX-1];
 static struct {
 	C3D_Tex plate[2];
 	bool plateReady[2];
+	C3D_Tex suit;            /* optional shared driver image, independent of the car and its paint */
+	bool suitReady;
 	fuv *hlcUv;
 	C3D_BufInfo hlcBufs;
 	float fade[2];             /* brake, reverse */
@@ -111,7 +126,7 @@ static struct {
 } rivals[RACE_CARS_MAX-1];
 static struct {
 	unsigned long long drawn[7];     /* by level; 6: the pack's full model (no detail levels) */
-	unsigned long long driversDrawn;
+	unsigned long long driversDrawn,mirrorDrawn,mirrorOutside;
 	u32 triangles, peakTriangles;
 } detailStats;
 static DriverSet ownDriver;
@@ -146,7 +161,6 @@ static C3D_AttrInfo highlightAttrs;
 typedef struct {float r,g,b,a;} HighlightColour;
 static HighlightColour *highlightColours;
 static u16 *highlightIndices;   /* the selected strips of a frame, drawn in one call */
-static VehicleLighting interiorLighting;
 static u32 steeringUvFactor, interiorUvFactor;
 static fcol *opponentColours[RACE_CARS_MAX-1];   /* per car lighting colours: one shared colour buffer cannot hold two cars in one frame */
 static C3D_BufInfo opponentBufs[RACE_CARS_MAX-1];
@@ -156,7 +170,7 @@ static unsigned opponentLightTicket;
 static float brakeLampFade, reverseLampFade;
 static bool windowTexOk, highlightTexOk;
 /* Chosen from the declared render model (renderCarLoadInterior). */
-static bool raceInterior, barchettaDriverWheel, showSecondaryWindow;
+static bool raceInterior, barchettaDriverWheel, showSecondaryWindow, legacyInnerGlass;
 static unsigned windowTintLevel;
 static float windowShadeBase;
 static CarStats stats;
@@ -222,21 +236,20 @@ static u16 *lightIndices(const VehicleLighting *lighting)
 	return out;
 }
 
-/* The lighting file's precise uv replaces the mesh's before equal corners are merged. retained: the mesh is relit each
- * frame, so its light indices are kept. */
+/* Replace the coarse UVs before merging equal corners. The interior also
+ * needs compact light indices. No attachment keeps the original stream. */
 static bool setupVehicleAttachment(CarMesh *mesh,CpuMesh *source,const char *lightingPath,
-                                   u32 *uvFactor,VehicleLighting *retained)
+                                   u32 *uvFactor,bool relight)
 {
-	VehicleLighting temporary={0};
-	VehicleLighting *lighting=retained ? retained : &temporary;
-	if (!lightingLoad(lighting,lightingPath,source->vcount)) return false;
-	*uvFactor=lighting->uvFactor;
+	VehicleLighting lighting={0};
+	if (!lightingLoad(&lighting,lightingPath,source->vcount)) return false;
+	*uvFactor=lighting.uvFactor;
 	for (u32 i=0;i<source->vcount;i++)
-		source->uv[i]=(fuv){(s16)lroundf(lighting->corners[i].u * *uvFactor),
-		                     (s16)lroundf((1-lighting->corners[i].v) * *uvFactor)};
-	lightingFree(&temporary);
-	u16 *light=NULL;
-	if (retained && !(light=lightIndices(retained))) return false;
+		source->uv[i]=(fuv){(s16)lroundf(lighting.corners[i].u * *uvFactor),
+		                     (s16)lroundf((1-lighting.corners[i].v) * *uvFactor)};
+	u16 *light=relight ? lightIndices(&lighting) : NULL;
+	lightingFree(&lighting);
+	if (relight && !light) return false;
 	return indexCarMesh(mesh,source,light,NULL,0);
 }
 
@@ -250,7 +263,7 @@ static RaceLoadStatus loadLampSet(LampSet *set,const char *root,const char *mesh
 	if (lampResult==MESH_LOAD_CANCELLED || !pollRaceLoad(load)) {freeMesh(&source);return RACE_LOAD_CANCELLED;}
 	const bool lampsOk=lampResult==MESH_LOAD_OK &&
 	    loadLampRanges(set,rootAsset(root,partsName),source.vcount) &&
-	    setupVehicleAttachment(&set->mesh,&source,rootAsset(root,lightingName),&set->uvFactor,NULL);
+	    setupVehicleAttachment(&set->mesh,&source,rootAsset(root,lightingName),&set->uvFactor,false);
 	freeMesh(&source);
 	if (!lampsOk) {*error="Could not load declared vehicle lamps";return RACE_LOAD_ERROR;}
 	bool materialsOk=loadMaterials(root,rootAsset(root,materialsName),NULL,set->mesh.corners,
@@ -287,7 +300,7 @@ static RaceLoadStatus loadDriverSet(DriverSet *drv,const char *root,const CarDet
 	if (res==MESH_LOAD_CANCELLED || !pollRaceLoad(load)) {freeMesh(&source);return RACE_LOAD_CANCELLED;}
 	if (res==MESH_LOAD_MEMORY) {*error="Not enough memory for the opponent cars";freeMesh(&source);return RACE_LOAD_ERROR;}
 	bool ok=res==MESH_LOAD_OK && source.vcount==file->driverCorners &&
-	    setupVehicleAttachment(&drv->body,&source,rootAsset(root,"models/driver_lighting.bin"),&drv->bodyUvFactor,NULL) &&
+	    setupVehicleAttachment(&drv->body,&source,rootAsset(root,"models/driver_lighting.bin"),&drv->bodyUvFactor,false) &&
 	    loadMaterials(root,rootAsset(root,"models/driver_materials.txt"),NULL,drv->body.corners,
 	        drv->bodyBatches,sizeof drv->bodyBatches/sizeof drv->bodyBatches[0],&drv->bodyBatchCount,
 	        true,false,loadView,LOAD_VIEW_CAR_TEXTURES,load,NULL);
@@ -300,7 +313,7 @@ static RaceLoadStatus loadDriverSet(DriverSet *drv,const char *root,const CarDet
 		if (res==MESH_LOAD_CANCELLED || !pollRaceLoad(load)) {freeMesh(&wsrc);return RACE_LOAD_CANCELLED;}
 		if (res==MESH_LOAD_MEMORY) {*error="Not enough memory for the opponent cars";freeMesh(&wsrc);return RACE_LOAD_ERROR;}
 		ok=res==MESH_LOAD_OK && wsrc.vcount==file->driverWheelCorners &&
-		    setupVehicleAttachment(&drv->wheel,&wsrc,rootAsset(root,"models/driver_wheel_lighting.bin"),&drv->wheelUvFactor,NULL) &&
+		    setupVehicleAttachment(&drv->wheel,&wsrc,rootAsset(root,"models/driver_wheel_lighting.bin"),&drv->wheelUvFactor,false) &&
 		    loadMaterials(root,rootAsset(root,"models/driver_wheel_materials.txt"),NULL,drv->wheel.corners,
 		        drv->wheelBatches,sizeof drv->wheelBatches/sizeof drv->wheelBatches[0],&drv->wheelBatchCount,
 		        true,false,loadView,LOAD_VIEW_CAR_TEXTURES,load,NULL);
@@ -323,6 +336,9 @@ static bool loadBodyLighting(CarBody *b,const char *path)
 		VehicleLightCorner c=b->lighting.corners[i];
 		b->source.uv[i]=(fuv){(s16)lroundf(c.u*b->lighting.uvFactor),(s16)lroundf((1-c.v)*b->lighting.uvFactor)};
 	}
+	/* UVs and light indices now live on the mesh. Keep the palette and scale. */
+	free(b->lighting.corners);
+	b->lighting.corners=NULL;
 	return true;
 }
 
@@ -454,6 +470,7 @@ static void ownPackRootAndSf(const char *vehicleRoot,const char *circuitId,char 
 		return;
 	}
 	cut=strstr(vehicleRoot,"/circuits/");
+	if (!cut) cut=strstr(vehicleRoot,"/night/");
 	if (cut) {
 		size_t n=(size_t)(cut-vehicleRoot)+1;
 		if (n>=cap) n=cap-1;
@@ -484,7 +501,7 @@ RaceLoadStatus renderCarLoadAttachments(const AssetConfig *assets,const char *ve
 		MeshLoadResult steeringResult=loadMesh(path,&source,NULL,load);
 		if (steeringResult==MESH_LOAD_CANCELLED || !pollRaceLoad(load)) {freeMesh(&source);return RACE_LOAD_CANCELLED;}
 		bool materialsOk=steeringResult==MESH_LOAD_OK &&
-		    setupVehicleAttachment(&steeringMesh,&source,rootAsset(vehicleRoot,"models/vehicle_steering_lighting.bin"),&steeringUvFactor,NULL) &&
+		    setupVehicleAttachment(&steeringMesh,&source,rootAsset(vehicleRoot,"models/vehicle_steering_lighting.bin"),&steeringUvFactor,false) &&
 		    loadMaterials(vehicleRoot,rootAsset(vehicleRoot,"models/vehicle_steering_materials.txt"),NULL,steeringMesh.corners,
 		        steeringBatches,sizeof steeringBatches/sizeof steeringBatches[0],&steeringBatchCount,true,false,
 		        loadView,LOAD_VIEW_CAR_TEXTURES,load,NULL);
@@ -508,7 +525,7 @@ RaceLoadStatus renderCarLoadAttachments(const AssetConfig *assets,const char *ve
 			u32 corners=source.vcount;
 			bool materialsOk=result==MESH_LOAD_OK && (i==0 || corners==12) &&
 			    setupVehicleAttachment(&driverMeshes[i].mesh,&source,
-			                           rootAsset(vehicleRoot,uvFiles[i]),&driverMeshes[i].uvFactor,NULL) &&
+			                           rootAsset(vehicleRoot,uvFiles[i]),&driverMeshes[i].uvFactor,false) &&
 			    loadMaterials(rootAsset(vehicleRoot,"driver/"),rootAsset(vehicleRoot,materialFiles[i]),NULL,
 			                  corners,driverMeshes[i].batches,sizeof driverMeshes[i].batches/sizeof driverMeshes[i].batches[0],
 			                  &driverMeshes[i].batchCount,true,false,loadView,LOAD_VIEW_CAR_TEXTURES,load,NULL);
@@ -523,7 +540,7 @@ RaceLoadStatus renderCarLoadAttachments(const AssetConfig *assets,const char *ve
 		        session,assets->vehicleDriverArchive,
 		        (unsigned long)driverMeshes[0].mesh.corners,(unsigned long)driverMeshes[1].mesh.corners);
 	} else if (!vehicleView) {
-		/* Retail 0x8c033968 puts the player in slot 0 (MALEA.DRV) rather than the opponent hash (detail/). */
+		/* Retail 0x8c033968 puts the player in slot 0 (MALEA.DRV) even when detail/ has a fallback. */
 		if (assets->vehicleDriverMounts[0]=='1') {
 			float sx=0,sy=0,sz=0;
 			if (sscanf(assets->vehicleDriverMounts+2,"%f %f %f",&sx,&sy,&sz)==3 &&
@@ -598,21 +615,26 @@ RaceLoadStatus renderCarLoadAttachments(const AssetConfig *assets,const char *ve
 }
 
 /* Which interior, glass tint and driver wheel the declared render model has, and the interior itself. */
-RaceLoadStatus renderCarLoadInterior(const AssetConfig *assets,const char *vehicleRoot,bool vehicleView,
+RaceLoadStatus renderCarLoadInterior(const AssetConfig *assets,const char *vehicleRoot,bool vehicleView,int tint,
     RaceLoadView *loadView,RaceLoadControl *load,const char **error)
 {
 	barchettaDriverWheel=assets->vehicleDriverGroup=='1' &&
 	    !strcmp(assets->vehicleDriverArchive,"MALEA.DRV") && !strcmp(assets->vehicleId,"BARCHETTA") &&
 	    !strcmp(assets->vehicleRenderModel,"BARCHETTA.NRM_RAC");
-	/* Retail races draw LST/RST interiors and tint 2 (112, 0x8c036350/0x8c112144) for both _RAC and _FEC exports;
-	 * inspection view keeps tint 1 (80). */
+	/* E74: the player's glass uses the garage/editor level. Inspection stays at level 1. */
 	raceInterior=!vehicleView;
-	windowTintLevel=vehicleView ? 1 : 2;
-	windowShadeBase=vehicleView ? 80.0f : 112.0f;
+	windowTintLevel=vehicleView ? 1 : savesWindowsLevel(tint);
+	windowShadeBase=(float)savesWindowsGrey(windowTintLevel);
+#ifdef MSR_HOST_SCREEN_TEXT
+	diagLog("CAR GLASS car=%s level=%u grey=%u",assets->vehicleId,windowTintLevel,(unsigned)windowShadeBase);
+#endif
 	const char *renderVariant=strrchr(assets->vehicleRenderModel,'.');
 	/* 0x8c0371c4:1786 draws WS2 on ext_idx == 0 (.NRM open-top models); closed .HRD/.SFT keep WS2 hidden (E122). */
 	showSecondaryWindow=renderVariant && !strncmp(renderVariant,".NRM",4) &&
 	    (renderVariant[4]=='\0' || renderVariant[4]=='_');
+	/* E122/E129: older showroom exports called WS2 "window". It is the
+	 * untextured inner pane on NRM, never the reflective headlamp cover. */
+	legacyInnerGlass=renderVariant && strstr(renderVariant,"_FEC") && !assets->secondaryWindow[0];
 	if ((raceInterior || vehicleView) && assets->interior[0]) {
 		char path[ASSET_ROOT_BYTES+sizeof(assets->interior)];
 		assetPathFrom(vehicleRoot,path,sizeof path,assets->interior);
@@ -620,7 +642,7 @@ RaceLoadStatus renderCarLoadInterior(const AssetConfig *assets,const char *vehic
 		MeshLoadResult interiorResult=loadMesh(path,&source,NULL,load);
 		if (interiorResult==MESH_LOAD_CANCELLED || !pollRaceLoad(load)) {freeMesh(&source);return RACE_LOAD_CANCELLED;}
 		bool materialsOk=interiorResult==MESH_LOAD_OK &&
-		    setupVehicleAttachment(&interiorMesh,&source,rootAsset(vehicleRoot,"models/vehicle_interior_lighting.bin"),&interiorUvFactor,&interiorLighting) &&
+		    setupVehicleAttachment(&interiorMesh,&source,rootAsset(vehicleRoot,"models/vehicle_interior_lighting.bin"),&interiorUvFactor,true) &&
 		    loadMaterials(vehicleRoot,rootAsset(vehicleRoot,"models/vehicle_interior_materials.txt"),NULL,interiorMesh.corners,
 		        interiorBatches,sizeof interiorBatches/sizeof interiorBatches[0],&interiorBatchCount,true,false,
 		        loadView,LOAD_VIEW_CAR_TEXTURES,load,NULL);
@@ -686,10 +708,6 @@ static bool indexCarBody(CarBody *b)
 	b->sourceLight=NULL;
 	if (!indexCarMesh(&b->mesh,&b->source,light,range,ranges)) return false;
 	if (!b->mesh.light) return true;
-	b->vertexLighting.corners=calloc(b->mesh.vertices,sizeof *b->vertexLighting.corners);
-	if (!b->vertexLighting.corners) return false;
-	b->vertexLighting.count=b->mesh.vertices;
-	for (u32 i=0;i<b->mesh.vertices;i++) b->vertexLighting.corners[i].index=b->mesh.light[i];
 	for (unsigned i=0;i<12;i++)
 		b->partVertices[i]=b->drawParts[1+i] ? vertexSpan(b->mesh.idx,b->drawParts[1+i]->first,b->drawParts[1+i]->count)
 		                                     : (LightingSpan){0,0};
@@ -701,7 +719,7 @@ static bool indexCarBody(CarBody *b)
  * corners that follow each other. batchRunEnds of the later batches are already set. */
 static u32 joinedRun(const CarBody *b,u32 i,u32 end)
 {
-	if (end<b->batchCount && b->batches[i].mode==b->batches[end].mode &&
+	if (end<b->batchCount && (b->batches[i].mode==2)==(b->batches[end].mode==2) &&
 	    b->batches[i].twoSided==b->batches[end].twoSided && b->batches[i].texture==b->batches[end].texture &&
 	    b->batchWheels[i]==b->batchWheels[end] && b->batchPlate[i]==b->batchPlate[end] &&
 	    b->batches[i].first+b->batches[i].count==b->batches[end].first)
@@ -754,6 +772,8 @@ static RaceLoadStatus loadBodyParts(CarBody *b,const AssetConfig *assets,const c
 	}
 	lightingPlateLoad(rootAsset(vehicleRoot,"models/vehicle_plate.txt"),b->source.vcount,&b->plateSpan);
 	markLegacyCarTwoSided(b);
+	if (meshOk) b->wheelAtlas=carWheelAtlas(b->batches,b->batchCount,b->source.uv,b->lighting.uvFactor,NULL,b->batchWheels);
+	if (meshOk) b->atlas=carAtlasBuild(b->batches,b->batchCount,b->source.uv,b->lighting.uvFactor,NULL);
 	/* The material loader admits only contiguous, whole-triangle ranges. */
 	unsigned carPartMask=1u<<CAR_BODY;
 	memset(b->drawParts,0,sizeof b->drawParts);
@@ -777,7 +797,7 @@ static RaceLoadStatus loadBodyParts(CarBody *b,const AssetConfig *assets,const c
 		return RACE_LOAD_ERROR;
 	}
 	b->lit[0]=(LightingSpan){0,b->mesh.vertices};
-	b->litCount=1;
+	b->litCount=b->directionalCount=1;
 	b->triangles=b->mesh.corners/3;
 	return RACE_LOAD_OK;
 }
@@ -792,11 +812,13 @@ RaceLoadStatus renderCarLoadParts(const AssetConfig *assets,const char *vehicleR
 
 static void freeBody(CarBody *b)
 {
+	if (b->rear) linearFree(b->rear);
+	b->rear=NULL;
+	b->atlas=b->wheelAtlas=NULL;
 	freeMaterials(b->batches,&b->batchCount);
 	freeCarMesh(&b->mesh);
 	freeMesh(&b->source);
 	free(b->sourceLight);b->sourceLight=NULL;
-	lightingFree(&b->vertexLighting);
 	lightingFree(&b->lighting);
 }
 
@@ -834,11 +856,13 @@ static bool detailPresent(const char *dir)
 
 static void freeDetail(DetailCar *d)
 {
-	for (unsigned i=0;i<CAR_DETAIL_LEVELS;i++) free(d->level[i]);   /* views: nothing of their own */
+	for (unsigned i=0;i<CAR_DETAIL_LEVELS;i++) if (d->level[i]) {
+		if (d->level[i]->rear) linearFree(d->level[i]->rear);
+		free(d->level[i]);
+	}
 	if (d->batches) freeMaterials(d->batches,&d->batchCount);
 	free(d->batches);
 	freeCarMesh(&d->mesh);
-	lightingFree(&d->vertexLighting);
 	lightingFree(&d->lighting);
 	freeMaterials(d->lamps.batches,&d->lamps.batchCount);
 	freeCarMesh(&d->lamps.mesh);
@@ -873,8 +897,9 @@ static bool addPiece(CarBody *v,const DetailCar *d,CarDetailSpan span,const Vehi
 static bool buildLevel(CarBody *v,const DetailCar *d,const CarDetailLevel *l,bool night)
 {
 	v->mesh=d->mesh;
+	v->atlas=d->atlas;
+	v->wheelAtlas=d->wheelAtlas;
 	v->lighting=d->lighting;
-	v->vertexLighting=d->vertexLighting;
 	v->plateNight=night;
 	bool ok=true;
 	for (unsigned slot=0;ok && slot<CAR_DETAIL_SLOTS;slot++) {
@@ -891,6 +916,7 @@ static bool buildLevel(CarBody *v,const DetailCar *d,const CarDetailLevel *l,boo
 		if (ok && !slot) {
 			/* The pieces drawn with the body's transform: night parts and the number plate. */
 			if (night && l->night.count) ok=addPiece(v,d,l->night,NULL,0);
+			v->directionalCount=v->litCount;
 			for (unsigned side=0;ok && side<2;side++)
 				if (l->plate[side].count) ok=addPiece(v,d,l->plate[side],NULL,(u8)(1+side));
 		}
@@ -905,7 +931,7 @@ static bool buildLevel(CarBody *v,const DetailCar *d,const CarDetailLevel *l,boo
 }
 
 /* The mesh, lighting, textures and level models of <dir>/detail/. */
-static RaceLoadStatus loadDetail(DetailCar *d,const AssetConfig *assets,const char *dir,bool night,RaceLoadView *loadView,
+static RaceLoadStatus loadDetail(DetailCar *d,int slot,const AssetConfig *assets,const char *dir,bool night,RaceLoadView *loadView,
     RaceLoadControl *load,const char **error)
 {
 	static const char *const bad="Could not load an opponent car's detail levels. Re-copy the pack";
@@ -941,6 +967,8 @@ static RaceLoadStatus loadDetail(DetailCar *d,const AssetConfig *assets,const ch
 	d->batches=calloc(DETAIL_BATCHES,sizeof *d->batches);
 	MeshRange *ranges=malloc(DETAIL_BATCHES*sizeof *ranges);
 	u16 *light=lightIndices(&d->lighting);
+	free(d->lighting.corners);
+	d->lighting.corners=NULL;
 	if (!d->batches || !ranges || !light) {freeMesh(&source);free(ranges);free(light);*error=full;return RACE_LOAD_ERROR;}
 	const bool materials=loadMaterials(root,rootAsset(root,"car_materials.txt"),NULL,source.vcount,d->batches,
 	    DETAIL_BATCHES,&d->batchCount,true,false,loadView,LOAD_VIEW_CAR_TEXTURES,load,NULL);
@@ -948,14 +976,20 @@ static RaceLoadStatus loadDetail(DetailCar *d,const AssetConfig *assets,const ch
 		freeMesh(&source);free(ranges);free(light);
 		return pollRaceLoad(load) ? RACE_LOAD_ERROR : RACE_LOAD_CANCELLED;
 	}
+	d->wheelAtlas=carWheelAtlas(d->batches,d->batchCount,source.uv,d->lighting.uvFactor,&d->file,NULL);
+	d->atlas=carAtlasBuild(d->batches,d->batchCount,source.uv,d->lighting.uvFactor,&d->file);
+	/* Keep each folder's own mesh, lighting, suit and registration. Finalise
+	 * texture pointers before any level copies the material table. */
+	for (int k=0;k<slot;k++) {
+		const DetailCar *owner=detailCars[k];
+		if (!owner || owner->batchCount!=d->batchCount || strcmp(owner->file.model,d->file.model)) continue;
+		u32 saved=carShareTextures(d->batches,owner->batches,d->batchCount,&d->atlas,&d->wheelAtlas);
+		if (saved) diagLog("OPPONENT TEXTURES slot=%d owner=%d shared_bytes=%lu",slot+1,k+1,(unsigned long)saved);
+	}
 	for (u32 i=0;i<d->batchCount;i++) ranges[i]=(MeshRange){d->batches[i].first,d->batches[i].count};
 	const bool indexed=indexCarMesh(&d->mesh,&source,light,ranges,d->batchCount);   /* consumes source and light */
 	free(ranges);
 	if (!indexed) return RACE_LOAD_ERROR;
-	d->vertexLighting.corners=calloc(d->mesh.vertices,sizeof *d->vertexLighting.corners);
-	if (!d->vertexLighting.corners) {*error=full;return RACE_LOAD_ERROR;}
-	d->vertexLighting.count=d->mesh.vertices;
-	for (u32 i=0;i<d->mesh.vertices;i++) d->vertexLighting.corners[i].index=d->mesh.light[i];
 
 	CarPoseParts pose;
 	if (carPosePartsLoadChecked(&pose,rootAsset(root,"carpose_parts.txt"),NULL)!=0) return RACE_LOAD_ERROR;
@@ -1012,6 +1046,26 @@ static RaceLoadStatus loadRivalSlot(int k,const AiField *field,const DetailCar *
 	char name[48];
 	const uint32_t key=carDetailPlateKey(field->plate[k]);
 	rivals[k].roof=field->roof[k];
+	if (d->driver.bodyBatchCount) {
+		/* D41. One car folder may serve several grid slots. The baked
+		 * driver remains the fallback for packs without the shared suits. */
+		const char letter=carDetailDriverLetter(k+1,false);
+		if (letter=='A') snprintf(name,sizeof name,"player_driver/textures/driver_body.tex");
+		else snprintf(name,sizeof name,"player_driver/textures/driver_%c.tex",letter);
+		const char *path=rootAsset(SD_ROOT,name);
+		FILE *probe=fopen(path,"rb");
+		if (probe) {
+			fclose(probe);
+			bool ranged=true;
+			rivals[k].suitReady=loadTexf(path,&rivals[k].suit,&ranged,load);
+			if (!pollRaceLoad(load)) return RACE_LOAD_CANCELLED;
+			if (!rivals[k].suitReady || !ranged) {
+				*error="Could not load an opponent driver's texture. Re-copy the pack";
+				return RACE_LOAD_ERROR;
+			}
+			diagLog("OPPONENT DRIVER slot=%d variant=%c",k+1,letter);
+		}
+	}
 	bool fellBack=false;
 	for (unsigned side=0;side<2;side++) {
 		snprintf(name,sizeof name,"detail/plates/%08lx_%c.tex",(unsigned long)key,side ? 'r' : 'f');
@@ -1045,14 +1099,21 @@ static RaceLoadStatus loadRivalDetail(int k,const AiField *field,bool night,Race
     const char **error)
 {
 	const char *dir=field->dir[k];
-	for (int j=0;j<k;j++) if (rivalDetail[j] && !strcmp(rivalDetail[j]->dir,dir)) rivalDetail[k]=rivalDetail[j];
+	for (int j=0;j<k;j++) if (rivalDetail[j] && !strcmp(rivalDetail[j]->dir,dir)) {
+		rivalDetail[k]=rivalDetail[j];
+#ifdef MSR_HOST_SCREEN_TEXT
+		diagLog("OPPONENT SHARED slot=%d owner=%d car=%s paint=%s",k+1,j+1,
+		        field->assets[k].vehicleId,field->assets[k].vehiclePaintSlot);
+#endif
+		break;
+	}
 	if (!rivalDetail[k]) {
 		const u32 before=linearSpaceFree();
 		DetailCar *d=calloc(1,sizeof *d);
 		if (!d) {*error="Not enough memory for the opponent cars";return RACE_LOAD_ERROR;}
 		detailCars[k]=d;
 		snprintf(d->dir,sizeof d->dir,"%s",dir);
-		const RaceLoadStatus status=loadDetail(d,&field->assets[k],dir,night,loadView,load,error);
+		const RaceLoadStatus status=loadDetail(d,k,&field->assets[k],dir,night,loadView,load,error);
 		if (status!=RACE_LOAD_OK) return status;
 		rivalDetail[k]=d;
 		diagLog("OPPONENT CAR slot=%d car=%s paint=%s model=%s levels=%lu,%lu,%lu,%lu vertices=%lu linear_bytes=%lu",k+1,
@@ -1158,13 +1219,15 @@ void renderCarResetWorldLight(void){lightWorldReset();}
 static bool prepareVehicleLighting(const CarBody *b,float yaw,const float *posedBody,u8 values[VEHICLE_LIGHT_VALUES],float side[2])
 {
 	if (!b->lighting.count) return false;
-	float c=cosf(yaw),s=sinf(yaw);
-	/* Normals are source palette directions, not half-turned mesh normals. */
-	float object[16]={-c,0,s,0,0,1,0,0,-s,0,-c,0,0,0,0,1};
+	/* Normals use source palette directions. A posed car has its axes already. */
+	float object[16]={0};
 	if (posedBody) {
 		for (unsigned axis=0;axis<3;axis++)
 			for (unsigned component=0;component<3;component++)
 				object[axis*4+component]=posedBody[axis*4+component]*(axis==1 ? 1.0f : -1.0f);
+	} else {
+		const float c=cosf(yaw),s=sinf(yaw);
+		object[0]=-c;object[2]=s;object[5]=1.0f;object[8]=-s;object[10]=-c;
 	}
 	float table[256];
 	if (!lightingBuild(b->lighting.directions,object,lightWorld(),table)) return false;
@@ -1195,12 +1258,12 @@ static void tintCar(const CarBody *b,const CarFrameDraw *draw,u32 face,fcol *col
 	u8 rgb[VEHICLE_LIGHT_VALUES][3];
 	if (!b->mesh.light) return;
 	lightingTint(face,draw->lighting,rgb);
-	for (unsigned s=0;s<b->litCount;s++)
+	for (unsigned s=0;s<b->directionalCount;s++)
 		for (u32 i=b->lit[s].first;i<b->lit[s].first+b->lit[s].count;i++) {
 			const u8 *c=rgb[b->mesh.light[i]];
 			colours[i]=(fcol){c[0],c[1],c[2],255};
 		}
-	lightingCarParts(&b->vertexLighting,draw->lighting,face,draw->wheelSide,draw->record,b->partVertices,b->plateVertices,
+	lightingCarParts(b->mesh.vertices,face,draw->wheelSide,draw->record,b->partVertices,b->plateVertices,
 	                 b->plateNight,(u8 (*)[4])colours);
 }
 
@@ -1246,6 +1309,74 @@ static CarDrawBounds boundCarMesh(const CarBody *b)
 	}
 	bounds.previewReady=true;
 	return bounds;
+}
+
+/* The optional index list is built only after the resident textures
+ * have moved. Wheel and transparent runs stay on the normal path. */
+static bool rearCandidate(const CarBody *b,u32 i)
+{
+	return !b->batchWheels[i] && !b->batches[i].twoSided && b->batches[i].mode!=2;
+}
+
+static void prepareRear(CarBody *b,CarRearView view)
+{
+	if (!b || b->rear || !b->batchCount || !b->mesh.idx || !b->mesh.vtx) return;
+	u32 corners=0;
+	for (u32 i=0;i<b->batchCount;i++) if (rearCandidate(b,i)) {
+		if (b->batches[i].count>65535u-corners) return;
+		corners+=b->batches[i].count;
+	}
+	const size_t bytes=sizeof(RearList)+sizeof(MeshRange)*b->batchCount+corners*sizeof(u16);
+	if (corners<96 || linearSpaceFree()<(4u<<20)+bytes) return;
+	RearList *list=malloc(bytes);
+	if (!list) return;
+	memset(list,0,sizeof *list+sizeof(MeshRange)*b->batchCount);
+	list->view=view;
+	u16 *index=(u16 *)(list->range+b->batchCount),*dst=index;
+	for (u32 i=0;i<b->batchCount;i=b->batchRunEnds[i]) if (rearCandidate(b,i)) {
+		const CityBatch *last=&b->batches[b->batchRunEnds[i]-1];
+		const u32 first=b->batches[i].first,end=last->first+last->count;
+		u16 *start=dst;
+		for (u32 j=first;j<end;j+=3) {
+			const u16 *tri=b->mesh.idx+j;
+			const CarVtx *v=b->mesh.vtx;
+			if (carFacesAway(view,v[tri[0]].pos,v[tri[1]].pos,v[tri[2]].pos)) continue;
+			*dst++=tri[0]; *dst++=tri[1]; *dst++=tri[2];
+		}
+		if ((u32)(dst-start)==end-first) dst=start;
+		else {
+			list->range[i]=(MeshRange){1+(u32)(start-index),(u32)(dst-start)};
+			list->omitted+=end-first-(u32)(dst-start);
+		}
+	}
+	/* Keep only changed runs in scarce GPU-readable memory. */
+	const size_t used=sizeof *list+sizeof(MeshRange)*b->batchCount+(dst-index)*sizeof(u16);
+	RearList *out=list->omitted>=96 ? linearAlloc(used) : NULL;
+	if (out) memcpy(out,list,used);
+	free(list);
+	if (!out) return;
+	out->index=(const u16 *)(out->range+b->batchCount);
+	if (R_FAILED(GSPGPU_FlushDataCache(out,used))) {
+		linearFree(out);
+		return;
+	}
+	if (!b->bounds.previewReady) b->bounds=boundCarMesh(b);
+	b->rear=out;
+}
+
+void renderCarPrepareRear(void)
+{
+	/* These are optimization regions in car coordinates. A view outside
+	 * its region always submits the original complete model. */
+	prepareRear(&own,(CarRearView){3.9f,6.35f,0.08f,0.12f,0.42f});
+	const CarRearView near={5.0f,18.75f,0.56f,-0.07f,0.30f},far={14.0f,30.0f,0.32f,-0.06f,0.18f};
+	for (int k=0;k<RACE_CARS_MAX-1;k++) {
+		prepareRear(rivalBodies[k],near);
+		if (detailCars[k]) {
+			prepareRear(detailCars[k]->level[0],near);
+			prepareRear(detailCars[k]->level[1],far);
+		}
+	}
 }
 
 static void makeCarModelViews(CarModelViews *out,const CarBody *b,const C3D_Mtx *view,const uint8_t *record,
@@ -1320,44 +1451,59 @@ static bool carBoundsInView(DrawBounds *viewBounds,const CarDrawBounds *bounds,c
 /* Environment-mapped glass: corners [first, first + count) of a mesh, with their moving coordinates written to uv. */
 static void drawReflection(RenderState *rs,const C3D_Tex *environment,fuv *uvOut,C3D_BufInfo *buffers,
                            const ReflectionNormals *normals,u32 first,u32 count,const float right[3],const float forward[3],
-                           const float phase[2],const C3D_Mtx *mv,bool *commandListOnly)
+                           const float phase[2],const C3D_Mtx *mv,int intensity,bool *commandListOnly)
 {
+	/* Right and forward are negated by carPoseMeshMatrix. The stored normal
+	 * negates X and Z, so undo the unmatched sign on Y once per batch. */
+	const float x[3]={right[0],-right[1],right[2]},z[3]={forward[0],-forward[1],forward[2]};
 	for (u32 i=first;i<first+count;i++) {
-		float uv[2];reflectionUv(normals->xyz+3*i,right,forward,phase[0],phase[1],uv);
+		float uv[2];reflectionUv(normals->xyz+3*i,x,z,phase[0],phase[1],uv);
 		uvOut[i]=(fuv){(s16)lroundf(uv[0]*4096),(s16)lroundf((1-uv[1])*4096)};
 	}
 	flushRenderRange(commandListOnly,uvOut+first,count*sizeof(fuv));
 	C3D_SetBufInfo(buffers);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locModelView,mv);
+	renderSetModelView(rs->locModelView,mv);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER,rs->locUvScale,1.0f/4096,1.0f/4096,1.0f/4096,1.0f/4096);
-	setTexEnv();C3D_TexBind(0,(C3D_Tex *)environment);
+	setTexEnv();
+	if (intensity>=0) {
+		C3D_TexEnv *env=C3D_GetTexEnv(0);
+		C3D_TexEnvColor(env,(u32)intensity*0x010101u);
+		C3D_TexEnvSrc(env,C3D_Both,GPU_CONSTANT,GPU_TEXTURE0,0);
+	}
+	C3D_TexBind(0,(C3D_Tex *)environment);
 	C3D_AlphaTest(false,GPU_ALWAYS,0);
-	C3D_DepthTest(true,GPU_GEQUAL,GPU_WRITE_ALL);
+	C3D_DepthTest(true,GPU_GEQUAL,GPU_WRITE_COLOR);
 	/* Source CW cull: keep counter-clockwise faces. */
 	C3D_CullFace(GPU_CULL_BACK_CCW);
 	C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ONE,GPU_ONE,GPU_ONE);
 	C3D_DrawArrays(GPU_TRIANGLES,first,count);
 }
 
-static void drawWindowReflection(RenderState *rs,CpuMesh *mesh,C3D_BufInfo *buffers,const ReflectionNormals *normals,
-                                 const float right[3],const float forward[3],const float phase[2],const C3D_Mtx *mv,
-                                 bool *commandListOnly)
+/* The shade is uniform across a pane. A constant avoids rewriting and
+ * flushing the colour stream every frame. */
+static void drawWindowShade(RenderState *rs,const C3D_Mtx *mv,C3D_BufInfo *buffers,u32 count,u8 grey)
 {
-	drawReflection(rs,&environmentTexture,mesh->uv,buffers,normals,0,mesh->vcount,right,forward,phase,mv,commandListOnly);
+	if (!count || !grey) return;
+	renderSetModelView(rs->locModelView,mv);
+	C3D_SetBufInfo(buffers);
+	C3D_TexEnv *env=C3D_GetTexEnv(0);
+	C3D_TexEnvInit(env);
+	C3D_TexEnvSrc(env,C3D_Both,GPU_CONSTANT,0,0);
+	C3D_TexEnvFunc(env,C3D_Both,GPU_REPLACE);
+	C3D_TexEnvColor(env,grey*0x010101u);
+	C3D_AlphaTest(false,GPU_ALWAYS,0);
+	C3D_DepthTest(true,GPU_GEQUAL,GPU_WRITE_COLOR);
+	C3D_CullFace(GPU_CULL_BACK_CCW);
+	C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ZERO,GPU_ONE_MINUS_SRC_COLOR,GPU_ZERO,GPU_ONE);
+	C3D_DrawArrays(GPU_TRIANGLES,0,count);
 }
 
-static void windowColour(CpuMesh *mesh,u8 value,bool *commandListOnly)
-{
-	for (u32 i=0;i<mesh->vcount;i++) mesh->col[i]=(fcol){value,value,value,0};
-	flushRenderRange(commandListOnly,mesh->col,mesh->vcount*sizeof(fcol));
-}
-
-static void drawBodyHighlight(RenderState *rs,const float object[16],C3D_FVec eye,u32 face,const C3D_Mtx *mv,
+static void drawBodyHighlight(RenderState *rs,const float object[16],C3D_FVec eye,u8 strength,const C3D_Mtx *mv,
                               bool *commandListOnly)
 {
 	float camera[3]={eye.x,eye.y,eye.z};
 	/* Retained executable default world light (1,1,1), normalized and local: constant in a race because the chase camera never
-	 * writes 0x8c1147b4 (see renderCarSetWorldLight). Camera metric selection remains a preview profile. */
+	 * writes 0x8c1147b4 (see renderCarSetWorldLight). */
 	const float unit=0.57735026919f;
 	float light[3],basis[9];
 	for (unsigned axis=0;axis<3;axis++) {
@@ -1367,17 +1513,15 @@ static void drawBodyHighlight(RenderState *rs,const float object[16],C3D_FVec ey
 	if (!reflectionHighlightBasis(object,camera,light,basis)) return;
 	stats.highlightBasisFrames++;
 	stats.highlightEligibleCorners+=highlightMesh.vcount;
-	float dx=eye.x-object[12],dy=eye.y-object[13],dz=eye.z-object[14];
-	float strength=(u8)reflectionIntensity(face,dx*dx+dy*dy+dz*dz,true);
 	C3D_Mtx biased=rs->projection;
 	/* Perspective depth a+b/z: scale only b, preserving screen X/Y and a. */
 	biased.r[2].w*=1.002f;
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locProjection,&biased);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locModelView,mv);
+	renderSetProjection(rs->locProjection,&biased);
+	renderSetModelView(rs->locModelView,mv);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER,rs->locUvScale,1.0f/4096,1.0f/4096,1.0f/4096,1.0f/4096);
 	C3D_SetAttrInfo(&highlightAttrs);C3D_SetBufInfo(&highlightBufs);
 	setTexEnv();C3D_TexBind(0,&highlightTexture);
-	C3D_AlphaTest(false,GPU_ALWAYS,0);C3D_DepthTest(true,GPU_GEQUAL,GPU_WRITE_ALL);
+	C3D_AlphaTest(false,GPU_ALWAYS,0);C3D_DepthTest(true,GPU_GEQUAL,GPU_WRITE_COLOR);
 	C3D_CullFace(GPU_CULL_BACK_CCW);
 	C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ONE,GPU_ONE,GPU_ONE);
 	u32 selected=0,corners=0,prepared=0;
@@ -1414,7 +1558,7 @@ static void drawBodyHighlight(RenderState *rs,const float object[16],C3D_FVec ey
 	if (selected>stats.highlightPeakGroups) stats.highlightPeakGroups=selected;
 	if (corners>stats.highlightPeakCorners) stats.highlightPeakCorners=corners;
 	C3D_SetAttrInfo(&rs->attrs);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locProjection,&rs->projection);
+	renderSetProjection(rs->locProjection,&rs->projection);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER,rs->locUvScale,1.0f/64,1.0f/64,1.0f/64,1.0f/64);
 	C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ZERO);
 	C3D_CullFace(GPU_CULL_NONE);
@@ -1448,8 +1592,7 @@ void renderCarPrimeLamps(const uint8_t *record)
 	reverseLampFade=gear==-1 ? 1.0f : 0.0f;
 }
 
-/* Brake and reverse lamps of one car. night: also the lit head and tail lamps (0x8c0371c4; the port draws them on the
- * opponents only so far). */
+/* Preset 13: brake/reverse lamps plus the head and tail lamps at night or in dense fog (E129). */
 static void drawLamps(RenderState *rs,const LampSet *set,const uint8_t *record,const float fade[2],bool night,
                       const C3D_Mtx *body,bool twoSided)
 {
@@ -1465,7 +1608,7 @@ static void drawLamps(RenderState *rs,const LampSet *set,const uint8_t *record,c
 	C3D_TexEnvSrc(tint,C3D_Both,GPU_PREVIOUS,GPU_CONSTANT,0);
 	C3D_TexEnvFunc(tint,C3D_Both,GPU_MODULATE);
 	C3D_SetBufInfo((C3D_BufInfo *)&set->mesh.bufs);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locModelView,body);
+	renderSetModelView(rs->locModelView,body);
 	float uvScale=1.0f/set->uvFactor;
 	C3D_FVUnifSet(GPU_VERTEX_SHADER,rs->locUvScale,uvScale,uvScale,uvScale,uvScale);
 	setTexEnv();
@@ -1514,7 +1657,7 @@ static u32 drawBodyAttachment(RenderState *rs,const C3D_Mtx *body, CarMesh *mesh
 	if (!count) return 0;
 	u32 corners=0;
 	C3D_SetBufInfo(&mesh->bufs);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locModelView,body);
+	renderSetModelView(rs->locModelView,body);
 	float uvScale=1.0f/uvFactor;
 	C3D_FVUnifSet(GPU_VERTEX_SHADER,rs->locUvScale,uvScale,uvScale,uvScale,uvScale);
 	setTexEnv();
@@ -1556,8 +1699,13 @@ static u32 drawBodyAttachment(RenderState *rs,const C3D_Mtx *body, CarMesh *mesh
 
 /* Seated driver body at the car's detail level plus turning steering wheel (0x8c036350, 0x8c0a76a8).
  * Tinted with lightingDriverFace(face, roof) via TexEnv stage 1 so one mesh serves every car of a model. */
+static C3D_Tex *suitOf(unsigned slot)
+{
+	return rivals[slot].suitReady ? &rivals[slot].suit : NULL;
+}
+
 static void drawDriverSet(RenderState *rs,const DriverSet *drv,CarDetailSpan span,const C3D_Mtx *body,
-                          const uint8_t *record,u32 face,unsigned roof,bool twoSided)
+                          const uint8_t *record,u32 face,unsigned roof,bool twoSided,C3D_Tex *suit)
 {
 	if (!span.count || !drv->bodyBatchCount) return;
 	const u32 df=lightingDriverFace(face,roof);
@@ -1570,7 +1718,7 @@ static void drawDriverSet(RenderState *rs,const DriverSet *drv,CarDetailSpan spa
 	C3D_DirtyTexEnv(tint);
 	setTexEnv();
 	C3D_SetBufInfo((C3D_BufInfo *)&drv->body.bufs);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locModelView,body);
+	renderSetModelView(rs->locModelView,body);
 	const float bScale=1.0f/drv->bodyUvFactor;
 	C3D_FVUnifSet(GPU_VERTEX_SHADER,rs->locUvScale,bScale,bScale,bScale,bScale);
 	bool curTwoSided=twoSided;
@@ -1592,7 +1740,7 @@ static void drawDriverSet(RenderState *rs,const DriverSet *drv,CarDetailSpan spa
 			if (blended!=blendedPass) continue;
 			const bool ts=twoSided || b->twoSided;
 			if (ts!=curTwoSided) {C3D_CullFace(ts ? GPU_CULL_NONE : GPU_CULL_BACK_CCW);curTwoSided=ts;}
-			C3D_TexBind(0,b->texture);
+			C3D_TexBind(0,suit ? suit : b->texture);
 			C3D_DrawElements(GPU_TRIANGLES,b->count,C3D_UNSIGNED_SHORT,drv->body.idx+b->first);
 		}
 	}
@@ -1619,21 +1767,157 @@ static void drawDriverSet(RenderState *rs,const DriverSet *drv,CarDetailSpan spa
 	C3D_FVUnifSet(GPU_VERTEX_SHADER,rs->locUvScale,1.0f/64,1.0f/64,1.0f/64,1.0f/64);
 }
 
+/* Four independently posed discs and four calipers often have just two
+ * materials between them. Batch contiguous runs without reordering their
+ * triangles or sharing transformed positions across cars. */
+enum { BRAKE_VERTICES = 2048 };
+typedef struct { fpos pos; fuv uv; fcol colour; } PosedVertex;
+static PosedVertex *brakes;
+static C3D_BufInfo brakeBuffers;
+static u32 brakeUsed;
+
+static inline float poseRow(const C3D_FVec *r,fpos p)
+{
+	return p.x*r->x+p.y*r->y+p.z*r->z+r->w;
+}
+
+static inline PosedVertex poseVertex(const C3D_Mtx *mv,const CarVtx *v,fcol colour)
+{
+	const fpos p={poseRow(&mv->r[0],v->pos),poseRow(&mv->r[1],v->pos),poseRow(&mv->r[2],v->pos)};
+	return (PosedVertex){p,v->uv,colour};
+}
+
+/* A successful C3D_FrameBegin retires the preceding frame. Every draw
+ * here appends to the same buffer until the next frame, including the
+ * rear view. A full buffer, unposed car or command-only submission keeps
+ * the regular indexed draw with its individual model-view matrix. */
+static u32 brakeRun(const CarBody *car,u32 first,const CarModelViews *views,const fcol *colours,u32 *vertices)
+{
+	u32 count=0,i=first;
+	const CityBatch *a=&car->batches[first];
+	while (i<car->batchCount) {
+		const CityBatch *b=&car->batches[i];
+		const unsigned part=carDrawSlot(car->batchWheels[i]);
+		if (part<CAR_DISC_FIRST || part>=CAR_DRAW_PARTS || car->batchPlate[i] ||
+		    b->texture!=a->texture || b->twoSided!=a->twoSided || (b->mode==2)!=(a->mode==2)) break;
+		if (b->count>BRAKE_VERTICES-brakeUsed-count) return first;
+		count+=b->count;
+		i++;
+	}
+	if (i<=car->batchRunEnds[first]) return first;
+	/* Perform the same three affine dot products as vshader.v.pica,
+	 * leaving the projection, UVs, per-car lighting and depth unchanged. */
+	for (u32 j=first;j<i;j++) {
+		const CityBatch *b=&car->batches[j];
+		const C3D_Mtx *mv=&views->part[carDrawSlot(car->batchWheels[j])];
+		for (u32 k=b->first;k<b->first+b->count;k++) {
+			const u16 ix=car->mesh.idx[k];
+			const CarVtx *v=&car->mesh.vtx[ix];
+			brakes[brakeUsed++]=poseVertex(mv,v,colours[ix]);
+		}
+	}
+	*vertices=count;
+	return i;
+}
+
+/* The New model can pose the four wheels of a rival on the same CPU
+ * worker that lights them. Keep wheel indices, the current material and
+ * triangle order. Only the main thread copies into GPU-readable storage,
+ * after FrameBegin and the worker fence. The mirror uses its own poses. */
+enum { WHEEL_VERTICES = 3072, WHEEL_CORNERS = 6144 };
+typedef struct { u32 first, end, offset, count, saved; } WheelRun;
+typedef struct {
+	PosedVertex vtx[WHEEL_VERTICES];
+	u16 idx[WHEEL_CORNERS];
+} WheelGeometry;
+typedef struct {
+	WheelGeometry geometry;
+	WheelRun run[RACE_CARS_MAX-1];
+	u32 vertices,corners;
+} WheelStage;
+static WheelStage *wheelStage;
+static WheelGeometry *wheelGpu;
+static C3D_BufInfo wheelBuffers;
+
+static void prepareWheelStorage(void)
+{
+	bool newModel=false;
+	if (wheelStage || linearSpaceFree()<(6u<<20)+sizeof *wheelGpu ||
+	    R_FAILED(APT_CheckNew3DS(&newModel)) || !newModel) return;
+	wheelStage=malloc(sizeof *wheelStage);
+	if (!wheelStage) return;
+	wheelGpu=linearAlloc(sizeof *wheelGpu);
+	BufInfo_Init(&wheelBuffers);
+	if (!wheelGpu || BufInfo_Add(&wheelBuffers,wheelGpu->vtx,sizeof *wheelGpu->vtx,3,0x210)<0) {
+		if (wheelGpu) linearFree(wheelGpu);
+		wheelGpu=NULL;
+		free(wheelStage);
+		wheelStage=NULL;
+	}
+}
+
+/* One adjacent run per car. Unposed, split-material or oversized sets
+ * use the normal draws. Do not advance either cursor on a partial run. */
+static WheelRun stageWheels(const CarFrameDraw *draw,const fcol *colours)
+{
+	const CarBody *car=draw->body;
+	const WheelRun none={0};
+	if (!draw->modelViews.posed || draw->ghostAlpha) return none;
+	u32 first=0;
+	while (first<car->batchCount && !car->batchWheels[first]) first=car->batchRunEnds[first];
+	if (first>=car->batchCount) return none;
+	const CityBatch *a=&car->batches[first];
+	u32 used=wheelStage->vertices,corners=wheelStage->corners;
+	u32 i=first,runs=0;
+	while (i<car->batchCount) {
+		const CityBatch *b=&car->batches[i];
+		const unsigned slot=carDrawSlot(car->batchWheels[i]);
+		if (!slot || slot>=CAR_DISC_FIRST || car->batchPlate[i] || b->texture!=a->texture ||
+		    b->twoSided!=a->twoSided || (b->mode==2)!=(a->mode==2)) break;
+		const CityBatch *last=&car->batches[car->batchRunEnds[i]-1];
+		const u32 length=last->first+last->count-b->first;
+		const LightingSpan span=car->partVertices[slot-1];
+		if (!span.count || span.count>WHEEL_VERTICES-used || length>WHEEL_CORNERS-corners) return none;
+		const u16 *source=car->mesh.idx+b->first;
+		for (u32 k=0;k<length;k++) {
+			const u32 index=source[k]-span.first;
+			if (index>=span.count) return none;
+			wheelStage->geometry.idx[corners++]=(u16)(used+index);
+		}
+		const C3D_Mtx *mv=&draw->modelViews.part[slot];
+		for (u32 k=span.first;k<span.first+span.count;k++) {
+			const CarVtx *v=&car->mesh.vtx[k];
+			wheelStage->geometry.vtx[used++]=poseVertex(mv,v,colours[k]);
+		}
+		runs++;
+		i=car->batchRunEnds[i];
+	}
+	if (runs<2) return none;
+	const WheelRun run={first,i,wheelStage->corners,corners-wheelStage->corners,runs-1};
+	wheelStage->vertices=used;
+	wheelStage->corners=corners;
+	return run;
+}
+
 /* The one car draw path: the player's body or an opponent's, with a colour buffer for each car.
  * Per-material culling follows retail 0x8c033d38 / 0x8c08ecca (qa/evidence/E-P4b-car-culling-and-clipper.md):
  * back-face culled except for materials marked two-sided (wheels and textures shared with them). */
 static void drawCarMesh(RenderState *rs,const CarBody *car,const CarModelViews *modelViews,float travel,float steerAngle,
                         C3D_BufInfo *buffers,float *wheelError,CarMaterialCounts *counts,const C3D_Tex plate[2],
-                        bool twoSided)
+                        bool twoSided,const fcol *colours,const WheelRun *wheels)
 {
 	float uvScale=1.0f/(car->lighting.count ? car->lighting.uvFactor : 64);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER,rs->locUvScale,uvScale,uvScale,uvScale,uvScale);
 	const C3D_Mtx *body=&modelViews->part[CAR_BODY];
+	const RearList *rear=car->rear;
+	if (rear && (twoSided || !modelViews->posed || counts!=&stats.materials ||
+	    !carRearViewActive(rear->view,&car->bounds.local[CAR_BODY],body,&rs->projection))) rear=NULL;
 	C3D_SetBufInfo(buffers);
 	if (car->batchCount) {
 		setTexEnv();
 		unsigned draws=0, textureBinds=0;
 		bool hasBlended=false;
+		bool inAtlas=false;
 		bool curTwoSided=twoSided;
 		C3D_CullFace(curTwoSided ? GPU_CULL_NONE : GPU_CULL_BACK_CCW);
 		for (unsigned pass=0;pass<1u+hasBlended;pass++) {
@@ -1658,9 +1942,20 @@ static void drawCarMesh(RenderState *rs,const CarBody *car,const CarModelViews *
 					i=next;
 					continue;
 				}
+				const MeshRange *range=rear && rear->range[i].first ? &rear->range[i] : NULL;
+				if (range && !range->count) { i=next; continue; }
 				const VehiclePart *part=car->batchWheels[i];
+				u32 combined=0;
+				const bool wheel=wheels && wheels->count && wheels->first==i;
+				if (wheel) {
+					combined=wheels->count;
+					next=wheels->end;
+				} else if (brakes && colours && modelViews->posed && carDrawSlot(part)>=CAR_DISC_FIRST) {
+					u32 end=brakeRun(car,i,modelViews,colours,&combined);
+					if (combined) next=end;
+				}
 				/* A texture change does not invalidate the model-view uniform. */
-				if (!viewSet || part!=previous) {
+				if (!combined && (!viewSet || part!=previous)) {
 					C3D_Mtx out;
 					if (part && modelViews->posed) {
 						out=modelViews->part[carDrawSlot(part)];
@@ -1674,7 +1969,7 @@ static void drawCarMesh(RenderState *rs,const CarBody *car,const CarModelViews *
 						}
 						Mtx_Multiply(&out,body,&localWheel);
 					}
-					C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locModelView,&out);
+					renderSetModelView(rs->locModelView,&out);
 					previous=part;
 					viewSet=true;
 				}
@@ -1693,11 +1988,33 @@ static void drawCarMesh(RenderState *rs,const CarBody *car,const CarModelViews *
 				}
 				const C3D_Tex *texture=plate && car->batchPlate[i] ? &plate[car->batchPlate[i]-1] : batch->texture;
 				if (texture!=boundTexture) {
+					const bool packed=texture==car->atlas || texture==car->wheelAtlas;
+					if (inAtlas!=packed) {
+						inAtlas=packed;
+						float scale=inAtlas ? 1.0f/CAR_ATLAS_FACTOR : uvScale;
+						C3D_FVUnifSet(GPU_VERTEX_SHADER,rs->locUvScale,scale,scale,scale,scale);
+					}
 					C3D_TexBind(0,(C3D_Tex *)texture);
 					boundTexture=texture;
 					textureBinds++;
 				}
-				C3D_DrawElements(GPU_TRIANGLES,last->first+last->count-batch->first,C3D_UNSIGNED_SHORT,car->mesh.idx+batch->first);
+				if (combined) {
+					C3D_Mtx eye;
+					Mtx_Identity(&eye);
+					renderSetModelView(rs->locModelView,&eye);
+					if (wheel) {
+						stats.wheelGroups++;
+						stats.wheelDrawsSaved+=wheels->saved;
+						C3D_SetBufInfo(&wheelBuffers);
+						C3D_DrawElements(GPU_TRIANGLES,combined,C3D_UNSIGNED_SHORT,wheelGpu->idx+wheels->offset);
+					} else {
+						C3D_SetBufInfo(&brakeBuffers);
+						C3D_DrawArrays(GPU_TRIANGLES,brakeUsed-combined,combined);
+					}
+					C3D_SetBufInfo(buffers);
+					viewSet=false;
+				} else if (range) C3D_DrawElements(GPU_TRIANGLES,range->count,C3D_UNSIGNED_SHORT,rear->index+(range->first-1));
+				else C3D_DrawElements(GPU_TRIANGLES,last->first+last->count-batch->first,C3D_UNSIGNED_SHORT,car->mesh.idx+batch->first);
 				draws++;
 				i=next;
 			}
@@ -1713,7 +2030,7 @@ static void drawCarMesh(RenderState *rs,const CarBody *car,const CarModelViews *
 		C3D_AlphaTest(false,GPU_ALWAYS,0);
 	} else {
 		setFlatEnv();
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locModelView,body);
+		renderSetModelView(rs->locModelView,body);
 		C3D_DrawElements(GPU_TRIANGLES, car->mesh.corners, C3D_UNSIGNED_SHORT, car->mesh.idx);
 	}
 	C3D_FVUnifSet(GPU_VERTEX_SHADER,rs->locUvScale,1.0f/64,1.0f/64,1.0f/64,1.0f/64);
@@ -1746,7 +2063,7 @@ static void drawRivalGlass(RenderState *rs,const DetailCar *d,const CarDetailLev
 	const float visible=skidFogFade(position,camera,fogLevel,0);   /* car+0x4f8 */
 	if (l->shade.count || (l->ws2.count && !rivals[slot].roof)) {
 		C3D_SetBufInfo((C3D_BufInfo *)&d->glassBufs);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locModelView,mv);
+		renderSetModelView(rs->locModelView,mv);
 		C3D_TexEnv *env=C3D_GetTexEnv(0);
 		C3D_TexEnvInit(env);
 		C3D_TexEnvSrc(env,C3D_Both,GPU_CONSTANT,0,0);
@@ -1771,7 +2088,7 @@ static void drawRivalGlass(RenderState *rs,const DetailCar *d,const CarDetailLev
 		const float *forward=views->posed ? views->posedBody+8 : flatForward;
 		float phase[2];reflectionPhase(position[0],position[2],phase);
 		drawReflection(rs,&d->env,rivals[slot].hlcUv,&rivals[slot].hlcBufs,&d->hlcNormals,l->hlc.first,l->hlc.count,
-		               right,forward,phase,mv,commandListOnly);
+		               right,forward,phase,mv,-1,commandListOnly);
 	}
 	setTexEnv();
 	C3D_DepthTest(true,GPU_GEQUAL,GPU_WRITE_ALL);
@@ -1788,6 +2105,7 @@ void renderCarPrepare(const RenderCars *cars,bool drawCars,const C3D_Mtx *view,C
 	const RenderPlayerCar *player=&cars->player;
 	CarFrameDraw *playerDraw=&carFrameDraws[0];
 	frame=(CarFrameCounts){0};
+	brakeUsed=0;
 	if (drawCars) {
 		makeCarModelViews(&playerDraw->modelViews,&own,view,player->record,
 		                  player->x,player->drawY+0.02f,player->z,player->yaw);
@@ -1852,7 +2170,7 @@ void renderCarDrawPlayer(RenderState *rs,const RenderCars *cars,bool drawScene,b
 	/* Car bodies, interiors and drivers use PVR presets 0/1/2/4/11/12/15 (KM_FOGTABLE); lamps use preset 3 (KM_NOFOG). */
 	if (sceneFog) C3D_FogGasMode(GPU_FOG,GPU_PLAIN_DENSITY,false);
 	drawCarMesh(rs,&own,&playerDraw->modelViews,playerDraw->travel,playerDraw->steer,&own.mesh.bufs,
-	            checkWheels ? &stats.wheelMatrixError : NULL,&stats.materials,NULL,twoSided);
+	            checkWheels ? &stats.wheelMatrixError : NULL,&stats.materials,NULL,twoSided,*commandListOnly ? NULL : own.mesh.col,NULL);
 	if ((raceInterior || !drawScene) && interiorBatchCount) {
 		if (playerDraw->lightingReady)
 			writeVehicleLighting(&interiorMesh,playerDraw->lighting,cars->player.face,interiorMesh.col,commandListOnly);
@@ -1880,81 +2198,80 @@ void renderCarDrawPlayer(RenderState *rs,const RenderCars *cars,bool drawScene,b
 			if (own.poseReady) {
 				C3D_Mtx drvMv=mv;
 				Mtx_Translate(&drvMv,ownDriverOffset[0],ownDriverOffset[1]-own.pose.low,ownDriverOffset[2],true);
-				drawDriverSet(rs,&ownDriver,ownDriverSpan,&drvMv,cars->player.record,cars->player.face,ownRoof,twoSided);
+				drawDriverSet(rs,&ownDriver,ownDriverSpan,&drvMv,cars->player.record,cars->player.face,ownRoof,twoSided,NULL);
 			}
 		} else {
-			drawDriverSet(rs,&ownDriver,ownDriverSpan,&mv,cars->player.record,cars->player.face,ownRoof,twoSided);
+			drawDriverSet(rs,&ownDriver,ownDriverSpan,&mv,cars->player.record,cars->player.face,ownRoof,twoSided,NULL);
 		}
 	}
 	if (sceneFog) C3D_FogGasMode(GPU_NO_FOG,GPU_PLAIN_DENSITY,false);
-	if (drawScene) {
-		float fade[2]={brakeLampFade,reverseLampFade};
-		if (cars->player.record && ownLamps.batchCount) stepLampFades(cars->player.record,fade);
-		brakeLampFade=fade[0];
-		reverseLampFade=fade[1];
-		drawLamps(rs,&ownLamps,cars->player.record,fade,false,&mv,twoSided);
-	}
-	else if (vehicleView)
+	if (!drawScene && vehicleView)
 		drawBodyAttachment(rs,&mv,&steeringMesh,steeringBatches,steeringBatchCount,steeringUvFactor,twoSided);
 }
 
-void renderCarDrawEffects(RenderState *rs,const RenderCars *cars,C3D_FVec eye,bool *commandListOnly)
+void renderCarDrawEffects(RenderState *rs,const RenderCars *cars,C3D_FVec eye,int fogLevel,
+                          bool tv,bool twoSided,bool *commandListOnly)
 {
 	const RenderPlayerCar *player=&cars->player;
-	const CarFrameDraw *playerDraw=&carFrameDraws[0];
-	const C3D_Mtx mv=playerDraw->modelViews.part[CAR_BODY];
-	if (highlightTexOk) {
-		float c=pmCosf(player->yaw),s=pmSinf(player->yaw);
-		float flatBody[16]={c,0,-s,0,0,1,0,0,s,0,c,0,player->x,player->y+0.02f,player->z,1};
-		const float *body=playerDraw->modelViews.posed ? playerDraw->modelViews.posedBody : flatBody;
-		drawBodyHighlight(rs,body,eye,player->face,&mv,commandListOnly);
-	}
-	if (windowTexOk || secondaryWindowMesh.vcount) {
-		float c=pmCosf(player->yaw),s=pmSinf(player->yaw);
-		float flatRight[3]={c,0,-s},flatForward[3]={s,0,c};
-		const float *right=playerDraw->modelViews.posed ? playerDraw->modelViews.posedBody : flatRight;
-		const float *forward=playerDraw->modelViews.posed ? playerDraw->modelViews.posedBody+8 : flatForward;
-		float phase[2];reflectionPhase(player->x,player->z,phase);
-		const float *origin=playerDraw->modelViews.posedBody+12;
-		float dx=eye.x-(playerDraw->modelViews.posed ? origin[0] : player->x);
-		float dy=eye.y-(playerDraw->modelViews.posed ? origin[1] : player->drawY);
-		float dz=eye.z-(playerDraw->modelViews.posed ? origin[2] : player->z);
-		float squared=dx*dx+dy*dy+dz*dz;
+	const CarModelViews *views=&carFrameDraws[0].modelViews;
+	const C3D_Mtx *mv=&views->part[CAR_BODY];
+	if (highlightTexOk || windowTexOk || secondaryWindowMesh.vcount) {
+		float body[16]={0};
+		if (views->posed) memcpy(body,views->posedBody,12*sizeof(float));
+		else {
+			const float c=pmCosf(player->yaw),s=pmSinf(player->yaw);
+			body[0]=body[10]=c;body[2]=-s;body[5]=1.0f;body[8]=s;
+		}
+		/* The drawing matrix includes the model's floor offset. Reflections
+		 * use the car's origin before that shift (E129), even on a slope. */
+		if (player->record) memcpy(body+12,player->record+0x30,3*sizeof(float));
+		else {body[12]=player->x;body[13]=player->drawY;body[14]=player->z;}
+		const float dx=eye.x-body[12],dy=eye.y-body[13],dz=eye.z-body[14];
+		const float metric=(dx*dx+dy*dy+dz*dz)*(320.0f/camDetailZoom());
+		const u8 intensity=(u8)reflectionIntensity(player->face,metric,true);
+		if (highlightTexOk && intensity) drawBodyHighlight(rs,body,eye,intensity,mv,commandListOnly);
+		const float camera[3]={eye.x,eye.y,eye.z};
+		const float visible=skidFogFade(body+12,camera,fogLevel,tv);
+		float phase[2];reflectionPhase(body[12],body[14],phase);
 		if (playerWindowMesh.vcount) {
-			/* Current preview camera/full-bright profile; dynamic source lighting and
-			 * camera-mode metric selection remain pending. */
-			windowColour(&playerWindowMesh,(u8)reflectionIntensity(player->face,squared,true),commandListOnly);
-			drawWindowReflection(rs,&playerWindowMesh,&playerWindowBufs,&playerWindowNormals,right,forward,phase,&mv,
-			                     commandListOnly);
-			windowColour(&windowShadeMesh,(u8)(windowShadeBase*reflectionVisibility(squared,40000.0f)),commandListOnly);
-			C3D_SetBufInfo(&windowShadeBufs);setFlatEnv();
-			/* Preset 17: untextured ZERO, ONE_MINUS_SRC_COLOR; not alpha glass. */
-			C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ZERO,GPU_ONE_MINUS_SRC_COLOR,GPU_ZERO,GPU_ONE);
-			C3D_DrawArrays(GPU_TRIANGLES,0,windowShadeMesh.vcount);
+			if (intensity) drawReflection(rs,&environmentTexture,playerWindowMesh.uv,&playerWindowBufs,
+			    &playerWindowNormals,0,playerWindowMesh.vcount,body,body+8,phase,mv,intensity,commandListOnly);
+			drawWindowShade(rs,mv,&windowShadeBufs,windowShadeMesh.vcount,(u8)(windowShadeBase*visible));
 		}
-		if (secondaryWindowMesh.vcount && showSecondaryWindow) {
-			windowColour(&secondaryWindowMesh,(u8)(48.0f*reflectionVisibility(squared,40000.0f)),commandListOnly);
-			C3D_SetBufInfo(&secondaryWindowBufs);setFlatEnv();
-			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locModelView,&mv);
-			C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ZERO,GPU_ONE_MINUS_SRC_COLOR,GPU_ZERO,GPU_ONE);
-			C3D_DrawArrays(GPU_TRIANGLES,0,secondaryWindowMesh.vcount);
+		if (showSecondaryWindow) {
+			C3D_BufInfo *buf=legacyInnerGlass ? &windowBufs : &secondaryWindowBufs;
+			u32 count=legacyInnerGlass ? windowMesh.vcount : secondaryWindowMesh.vcount;
+			drawWindowShade(rs,mv,buf,count,(u8)(DETAIL_SHADE_OPEN*visible));
 		}
-		if (windowMesh.vcount)
-			drawWindowReflection(rs,&windowMesh,&windowBufs,&windowNormals,right,forward,phase,&mv,commandListOnly);
+		if (windowMesh.vcount && !legacyInnerGlass)
+			drawReflection(rs,&environmentTexture,windowMesh.uv,&windowBufs,&windowNormals,
+			               0,windowMesh.vcount,body,body+8,phase,mv,-1,commandListOnly);
+		setTexEnv();
+		C3D_DepthTest(true,GPU_GEQUAL,GPU_WRITE_ALL);
 		C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ZERO);
 		C3D_CullFace(GPU_CULL_NONE);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER,rs->locUvScale,1.0f/64,1.0f/64,1.0f/64,1.0f/64);
 	}
+	float fade[2]={brakeLampFade,reverseLampFade};
+	if (player->record && ownLamps.batchCount) stepLampFades(player->record,fade);
+	brakeLampFade=fade[0];
+	reverseLampFade=fade[1];
+	drawLamps(rs,&ownLamps,player->record,fade,own.plateNight || fogLevel==2,mv,twoSided);
 }
 
 /* Worker job: the corner colours of the prepared opponents, into their staging copies. */
 static void lightOpponents(void *unused)
 {
 	(void)unused;
+	if (wheelStage) wheelStage->vertices=wheelStage->corners=0;
 	for (unsigned i=1;i<=frame.prepared;i++) {
 		const CarFrameDraw *draw=&carFrameDraws[i];
 		fcol *staging=opponentStaging[draw->opponentSlot];
-		if (draw->lightingReady && staging) tintCar(draw->body,draw,draw->face,staging);   /* writes nothing without a light table */
+		if (wheelStage) wheelStage->run[i-1]=(WheelRun){0};
+		if (draw->lightingReady && staging && draw->body->mesh.light) {
+			tintCar(draw->body,draw,draw->face,staging);
+			if (wheelStage) wheelStage->run[i-1]=stageWheels(draw,staging);
+		}
 	}
 }
 
@@ -1964,10 +2281,14 @@ void renderCarLightOpponents(void)
 }
 
 /* Opponents: each its own car and colour buffer; then their glass and lamps over all of the bodies. */
-void renderCarDrawOpponents(RenderState *rs,C3D_FVec eye,int fogLevel,bool twoSided,bool sceneFog,
-                            bool *commandListOnly)
+void renderCarDrawOpponents(RenderState *rs,bool twoSided,bool sceneFog,bool *commandListOnly)
 {
 	renderWorkerWait(opponentLightTicket);
+	const bool wheels=frame.prepared && wheelStage && !*commandListOnly && wheelStage->corners;
+	if (wheels) {
+		memcpy(wheelGpu->vtx,wheelStage->geometry.vtx,wheelStage->vertices*sizeof *wheelGpu->vtx);
+		memcpy(wheelGpu->idx,wheelStage->geometry.idx,wheelStage->corners*sizeof *wheelGpu->idx);
+	}
 	if (sceneFog && frame.prepared) C3D_FogGasMode(GPU_FOG,GPU_PLAIN_DENSITY,false);
 	for (unsigned i=1;i<=frame.prepared;i++) {
 		const CarFrameDraw *draw=&carFrameDraws[i];
@@ -1987,19 +2308,25 @@ void renderCarDrawOpponents(RenderState *rs,C3D_FVec eye,int fogLevel,bool twoSi
 			C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_SRC_ALPHA,GPU_ONE_MINUS_SRC_ALPHA,GPU_ONE,GPU_ZERO);
 		}
 		drawCarMesh(rs,body,&draw->modelViews,draw->travel,draw->steer,&opponentBufs[slot],NULL,&stats.materials,
-		            rivalDetail[slot] ? rivals[slot].plate : NULL,twoSided);
+		            rivalDetail[slot] ? rivals[slot].plate : NULL,twoSided,*commandListOnly ? NULL : opponentColours[slot],
+		            wheels ? &wheelStage->run[i-1] : NULL);
 		if (ghostBlend) C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ZERO);
 		const DetailCar *d=rivalDetail[slot];
-		if (!ghostBlend && d && d->driver.bodyBatchCount) {
+		/* E124: even a fully opaque replay ghost has no seated driver (0x8c0369e8). */
+		if (d && d->driver.bodyBatchCount && carDetailDriverLetter(slot+1,draw->ghostAlpha!=0)) {
 			const int index=(int)(body==d->level[0] ? 0 : body==d->level[1] ? 1 : body==d->level[2] ? 2 : 3);
 			if (d->file.level[index].driver.count) {
 				drawDriverSet(rs,&d->driver,d->file.level[index].driver,&draw->modelViews.part[CAR_BODY],
-				              draw->record,draw->face,(unsigned)rivals[slot].roof,twoSided);
+				              draw->record,draw->face,(unsigned)rivals[slot].roof,twoSided,suitOf(slot));
 				detailStats.driversDrawn++;
 			}
 		}
 	}
 	if (sceneFog && frame.prepared) C3D_FogGasMode(GPU_NO_FOG,GPU_PLAIN_DENSITY,false);
+}
+
+void renderCarDrawOpponentEffects(RenderState *rs,C3D_FVec eye,int fogLevel,bool twoSided,bool *commandListOnly)
+{
 	for (unsigned i=1;i<=frame.prepared;i++) {
 		const CarFrameDraw *draw=&carFrameDraws[i];
 		unsigned slot=draw->opponentSlot;
@@ -2008,7 +2335,7 @@ void renderCarDrawOpponents(RenderState *rs,C3D_FVec eye,int fogLevel,bool twoSi
 		const int index=(int)(draw->body==d->level[0] ? 0 : draw->body==d->level[1] ? 1 : draw->body==d->level[2] ? 2 : 3);
 		drawRivalGlass(rs,d,&d->file.level[index],slot,&draw->modelViews,draw->record,draw->yaw,eye,fogLevel,true,
 		               commandListOnly);
-		drawLamps(rs,&d->lamps,draw->record,rivals[slot].fade,draw->body->plateNight,&draw->modelViews.part[CAR_BODY],
+		drawLamps(rs,&d->lamps,draw->record,rivals[slot].fade,draw->body->plateNight || fogLevel==2,&draw->modelViews.part[CAR_BODY],
 		          twoSided);
 	}
 	stats.opponentsDrawn+=frame.prepared;
@@ -2017,11 +2344,14 @@ void renderCarDrawOpponents(RenderState *rs,C3D_FVec eye,int fogLevel,bool twoSi
 /* The mirror's view has levels of its own, 4 and 5 (0x8c038824), so it lights what it draws. Brake and reverse lamps
  * and window darkening are drawn; the original draws no head or tail lamps there. The moving glass reflection is left
  * out: its coordinates have one buffer per car, which the main view writes. */
-void renderCarDrawMirror(RenderState *rs,const C3D_Mtx *view,const RenderCars *cars,C3D_FVec eye,int fogLevel,
+void renderCarDrawMirror(RenderState *rs,const C3D_Mtx *view,const C3D_Mtx *lens,const RenderCars *cars,C3D_FVec eye,int fogLevel,
                          bool twoSided,bool sceneFog,float mirrorFar,bool *commandListOnly)
 {
 	CarMaterialCounts counts={0};   /* the session's car counts are of the main view */
 	int level[RACE_CARS_MAX];
+	C3D_FVec planes[DRAW_CLIP_PLANES];
+	makeDrawClipPlanes(planes,lens);
+	const float eyeScale=positionScale((fpos){eye.x,eye.y,eye.z});
 	chooseLevels(cars,eye,true,level);
 	for (unsigned i=0;i<cars->opponentCount;i++) {
 		const RenderOpponentCar *o=&cars->opponent[i];
@@ -2037,6 +2367,18 @@ void renderCarDrawMirror(RenderState *rs,const C3D_Mtx *view,const RenderCars *c
 		}
 		CarFrameDraw draw={0};
 		makeCarModelViews(&draw.modelViews,body,view,o->sim->car,os.x,drawY,os.z,os.yaw);
+		/* As in the main view, reject only a whole transformed car. Keep a
+		 * little extra room for trim and lamps outside the reduced mesh. */
+		DrawBounds bounds;
+		if (carBoundsInView(&bounds,&body->bounds,&draw.modelViews)) {
+			bounds.minimum.x-=0.5f; bounds.minimum.y-=0.5f; bounds.minimum.z-=0.5f;
+			bounds.maximum.x+=0.5f; bounds.maximum.y+=0.5f; bounds.maximum.z+=0.5f;
+			if (drawBoundsOutside(&bounds,planes,eyeScale)) {
+				detailStats.mirrorOutside++;
+				continue;
+			}
+		}
+		detailStats.mirrorDrawn++;
 		const DetailCar *d=rivalDetail[o->slot];
 		if (d && prepareVehicleLighting(body,os.yaw,draw.modelViews.posed ? draw.modelViews.posedBody : NULL,draw.lighting,
 		                                draw.wheelSide)) {
@@ -2045,15 +2387,15 @@ void renderCarDrawMirror(RenderState *rs,const C3D_Mtx *view,const RenderCars *c
 		}
 		if (sceneFog) C3D_FogGasMode(GPU_FOG,GPU_PLAIN_DENSITY,false);
 		drawCarMesh(rs,body,&draw.modelViews,o->travel,o->steer,&opponentBufs[o->slot],NULL,&counts,
-		            d ? rivals[o->slot].plate : NULL,twoSided);
+		            d ? rivals[o->slot].plate : NULL,twoSided,*commandListOnly ? NULL : opponentColours[o->slot],NULL);
 		if (!d) {
 			if (sceneFog) C3D_FogGasMode(GPU_NO_FOG,GPU_PLAIN_DENSITY,false);
 			continue;
 		}
 		const int index=(int)(body==d->level[0] ? 0 : body==d->level[1] ? 1 : body==d->level[2] ? 2 : 3);
-		if (d->driver.bodyBatchCount && d->file.level[index].driver.count)
+		if (d->driver.bodyBatchCount && d->file.level[index].driver.count && carDetailDriverLetter(o->slot+1,o->ghostAlpha!=0))
 			drawDriverSet(rs,&d->driver,d->file.level[index].driver,&draw.modelViews.part[CAR_BODY],
-			              o->sim->car,o->face,(unsigned)rivals[o->slot].roof,twoSided);
+			              o->sim->car,o->face,(unsigned)rivals[o->slot].roof,twoSided,suitOf(o->slot));
 		if (sceneFog) C3D_FogGasMode(GPU_NO_FOG,GPU_PLAIN_DENSITY,false);
 		drawRivalGlass(rs,d,&d->file.level[index],o->slot,&draw.modelViews,o->sim->car,os.yaw,eye,fogLevel,false,
 		               commandListOnly);
@@ -2077,7 +2419,7 @@ void renderCarReset(void)
 	windowTexOk=highlightTexOk=false;
 	brakeLampFade=reverseLampFade=0.0f;
 	windowTintLevel=0;
-	raceInterior=barchettaDriverWheel=showSecondaryWindow=false;
+	raceInterior=barchettaDriverWheel=showSecondaryWindow=legacyInnerGlass=false;
 	ownDriverSpan=(CarDetailSpan){0,0};
 	memset(ownDriverOffset,0,sizeof ownDriverOffset);
 	ownDriverUseLow=false;
@@ -2088,6 +2430,17 @@ void renderCarReset(void)
 
 void renderCarPrepareBounds(void)
 {
+	/* Only a grid needs the extra buffer. Leave room for the remaining
+	 * effects, audio and mirror lists on memory-constrained tracks. */
+	if (!brakes && linearSpaceFree()>(6u<<20)) {
+		brakes=linearAlloc(BRAKE_VERTICES*sizeof *brakes);
+		BufInfo_Init(&brakeBuffers);
+		if (brakes && BufInfo_Add(&brakeBuffers,brakes,sizeof *brakes,3,0x210)<0) {
+			linearFree(brakes);
+			brakes=NULL;
+		}
+	}
+	prepareWheelStorage();
 	own.bounds=boundCarMesh(&own);
 	for (int k=0;k<RACE_CARS_MAX-1;k++) {
 		if (rivalBodies[k]) rivalBodies[k]->bounds=boundCarMesh(rivalBodies[k]);
@@ -2145,6 +2498,12 @@ void renderCarPlaceVram(void)
 
 void renderCarFree(void)
 {
+	if (wheelGpu) linearFree(wheelGpu);
+	wheelGpu=NULL;
+	free(wheelStage);
+	wheelStage=NULL;
+	if (brakes) linearFree(brakes);
+	brakes=NULL;
 	if (windowTexOk) C3D_TexDelete(&environmentTexture);
 	if (highlightTexOk) C3D_TexDelete(&highlightTexture);
 	windowTexOk=highlightTexOk=false;
@@ -2162,7 +2521,6 @@ void renderCarFree(void)
 	ownDriverUseLow=false;
 	freeMaterials(interiorBatches, &interiorBatchCount);
 	freeCarMesh(&interiorMesh);
-	lightingFree(&interiorLighting);
 	freeBody(&own);
 	freeMesh(&windowMesh);reflectionFree(&windowNormals);
 	freeMesh(&playerWindowMesh);freeMesh(&windowShadeMesh);freeMesh(&secondaryWindowMesh);reflectionFree(&playerWindowNormals);
@@ -2181,10 +2539,14 @@ void renderCarFreeOpponents(void)
 		diagLog("OPPONENT LEVELS drawn l2=%llu l3=%llu l4=%llu l5=%llu full=%llu peak_triangles=%lu drivers=%llu",detailStats.drawn[2],
 		        detailStats.drawn[3],detailStats.drawn[4],detailStats.drawn[5],detailStats.drawn[6],
 		        (unsigned long)detailStats.peakTriangles,detailStats.driversDrawn);
+	if (detailStats.mirrorDrawn || detailStats.mirrorOutside)
+		diagLog("OPPONENT MIRROR drawn=%llu outside=%llu",detailStats.mirrorDrawn,detailStats.mirrorOutside);
 	memset(&detailStats,0,sizeof detailStats);
-	for (int k=0;k<RACE_CARS_MAX-1;k++) {
+	/* Release borrowers before their texture owners. */
+	for (int k=RACE_CARS_MAX-2;k>=0;k--) {
 		for (unsigned side=0;side<2;side++)
 			if (rivals[k].plateReady[side]) C3D_TexDelete(&rivals[k].plate[side]);
+		if (rivals[k].suitReady) C3D_TexDelete(&rivals[k].suit);
 		if (rivals[k].hlcUv) linearFree(rivals[k].hlcUv);
 		memset(&rivals[k],0,sizeof rivals[k]);
 		rivalDetail[k]=NULL;

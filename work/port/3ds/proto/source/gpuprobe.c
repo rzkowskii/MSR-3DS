@@ -1,4 +1,5 @@
 #include "gpuprobe.h"
+#include "render_lens.h"
 #include "diag.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -93,8 +94,8 @@ bool gpuProbeRun(const GpuProbeEnv *e)
         C3D_FrameDrawOn(e->target);
         if (stage>=1) {
             C3D_SetAttrInfo(e->attrs);
-            C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,e->locProjection,stage==4?&persp:&identity);
-            C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,e->locModelView,stage==4?&view:&identity);
+            renderSetProjection(e->locProjection,stage==4?&persp:&identity);
+            renderSetModelView(e->locModelView,stage==4?&view:&identity);
             C3D_FVUnifSet(GPU_VERTEX_SHADER,e->locUvScale,1.0f/8,1.0f/8,1.0f/8,1.0f/8);
             C3D_CullFace(GPU_CULL_NONE);C3D_DepthTest(true,GPU_GEQUAL,GPU_WRITE_ALL);
         }

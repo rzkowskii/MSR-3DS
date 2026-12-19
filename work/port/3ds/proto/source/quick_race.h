@@ -12,7 +12,7 @@
 #include "modes_rules.h"
 
 #define QR_MAX_OPPONENTS MR_QR_SLOTS   /* 5 */
-#define QR_MAX_DEMO_CARS 6
+#define QR_MAX_DEMO_CARS MENUS_DEMO_CARS
 #define QR_HANDICAP_MIN (-60)
 #define QR_HANDICAP_MAX 60
 #define QR_AI_PACE_SCALE 1.0f          /* 0x8c07f1dc: Quick Race kind 0xb keeps P[2] = 1.0f */
@@ -78,9 +78,11 @@ void qrBuildFieldPlan(const MenusPack *pack, const int32_t slotCar[QR_MAX_OPPONE
                       const int32_t slotColour[QR_MAX_OPPONENTS], int32_t handicapSec,
                       QrFieldPlan *out);
 
-/* Resolves a shared Garage vehicle folder slug for CARS.INI carIdx, paint slot and day/night.
+/* Resolve a saved roof within this car's paint variants, keeping a manual choice intact. */
+const MenusVehicle *qrRoofVariant(const MenusPack *pack, const MenusVehicle *choice, int style);
+/* Resolves a shared Garage vehicle folder slug for CARS.INI carIdx, paint slot and weather.
  * Returns NULL when the pack carries no shared export for that car. */
-const char *qrFindVehicleSlug(const MenusPack *pack, int carIdx, int colour, bool night, int *outRoof);
+const char *qrFindVehicleSlug(const MenusPack *pack, int carIdx, int colour, bool night, bool wet, int *outRoof);
 
 /* True for internal demo entries ("TESTING", "TESTING_2", "TESTING_3") hidden in Options -> Demos
  * and Attract Mode (0x8c058e5c, 0x8c05948c). */

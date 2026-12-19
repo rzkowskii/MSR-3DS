@@ -58,6 +58,7 @@ void effectsWorldDrawDecals(const C3D_Mtx *view, int modelViewLoc, int uvScaleLo
 void effectsWorldDrawMirror(const C3D_Mtx *view, int modelViewLoc, int uvScaleLoc, C3D_FVec eye, float eyeLift,
                             const VehicleGroundGrid *ground, const VehicleSim *player, const RaceCars *opponents,
                             int fogLevel, float clipFar, bool sceneFog);
+void effectsWorldPlaceVram(void);
 void effectsWorldUnload(void);
 
 #endif

@@ -7,6 +7,9 @@
 #include <stdbool.h>
 #include "effects_particle_common.h"
 
+/* 3DS display treatment for one RGB565 mip in 8x8 PICA tiles. */
+void smokeFeather565(uint16_t *pixels, unsigned width, unsigned height);
+
 enum { SPRAY_SLOTS = 240 }; /* one pool for all cars (0x8c532094) */
 
 enum { SPRAY_SMOKE = 1, SPRAY_WET = 2, SPRAY_GRAVEL = 3, SPRAY_GRASS = 4 };

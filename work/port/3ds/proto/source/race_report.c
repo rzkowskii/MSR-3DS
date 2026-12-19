@@ -3,6 +3,12 @@
 void raceLogRenderTotals(const RaceTotals *t)
 {
 	const CityInfo city=renderCityInfo();
+	if (opponentsActive && raceCars.brain) {
+		const float rate=vehicleSim.config.tickRate;
+		diagLog("GRID MOTION session=%u ticks=%u hz=%.2f go=%u released=%u peak_mps=%.2f slot=%u tick=%u failures=%u",
+		        residencyClock.session,raceCars.ticks,(double)rate,raceCars.goTick,raceCars.firstRunningTick,
+		        (double)(sqrtf(raceCars.peakStepSquared)*rate),raceCars.peakSlot,raceCars.peakTick,raceCars.failures);
+	}
 	diagLog("GPU cache session=%u command_list_frames=%u heap_flush_frames=%u ranges_ready=%d",
 	        residencyClock.session,t->frame.cacheCommandFrames,t->frame.cacheHeapFrames,t->frame.cacheRangesReady);
 	if (t->vehicleView) diagLog("QA CHAPTER scene reduced_frames=%u",t->reducedSceneFrames);
@@ -21,9 +27,12 @@ void raceLogRenderTotals(const RaceTotals *t)
 		diagLog("RENDER ORDER session=%u front_views=%u moved_draws=%llu",residencyClock.session,t->city.orderViews,
 		        t->city.orderMoved);
 	if (t->city.cellViews || t->city.cellFallbacks)
-		diagLog("RENDER CELLS session=%u views=%u whole_material_views=%u nodes=%llu corners=%llu back_corners=%llu peak_corners=%lu",
+		diagLog("RENDER CELLS session=%u views=%u whole_material_views=%u nodes=%llu corners=%llu back_corners=%llu peak_corners=%lu outside_corners=%llu",
 		        residencyClock.session,t->city.cellViews,t->city.cellFallbacks,t->city.cellNodes,t->city.cellCorners,
-		        t->city.cellBackCorners,(unsigned long)t->city.cellPeakCorners);
+		        t->city.cellBackCorners,(unsigned long)t->city.cellPeakCorners,t->city.cellOutsideCorners);
+	if (t->city.cellPlanned || t->city.mirrorPlanned)
+		diagLog("RENDER INDEX session=%u main=%llu copied=%llu mirror=%llu mirror_copied=%llu",
+		        residencyClock.session,t->city.cellPlanned,t->city.cellWritten,t->city.mirrorPlanned,t->city.mirrorWritten);
 	if (city.batches)
 		diagLog("RENDER CITY VIEW session=%u rebuilt_frames=%u reused_frames=%u reused_index_frames=%u",
 		        residencyClock.session,t->city.cityViewRebuiltFrames,t->city.cityViewReusedFrames,t->city.transparentIndexReusedFrames);
@@ -32,8 +41,9 @@ void raceLogRenderTotals(const RaceTotals *t)
 	if (city.batches)
 		diagLog("RENDER CITY TEXTURES session=%u opaque_binds=%llu transparent_binds=%llu opaque_submissions=%llu",
 		        residencyClock.session,t->city.opaqueTextureBinds,t->city.transparentTextureBinds,t->city.opaqueSubmissions);
-	diagLog("RENDER OPPONENTS session=%u eligible=%llu distance_culled=%llu frustum_culled=%llu drawn=%llu",
-	        residencyClock.session,t->cars.opponentsEligible,t->cars.opponentsDistant,t->cars.opponentsOffscreen,t->cars.opponentsDrawn);
+	diagLog("RENDER OPPONENTS session=%u eligible=%llu distance_culled=%llu frustum_culled=%llu drawn=%llu wheel_groups=%lu wheel_saved=%lu",
+	        residencyClock.session,t->cars.opponentsEligible,t->cars.opponentsDistant,t->cars.opponentsOffscreen,t->cars.opponentsDrawn,
+	        (unsigned long)t->cars.wheelGroups,(unsigned long)t->cars.wheelDrawsSaved);
 	if (city.transparentTriangles)
 		diagLog("RENDER TRANSPARENT session=%u triangles=%llu culled=%llu submissions=%llu material_runs=%llu indexed_frames=%llu",
 		        residencyClock.session,t->city.transparentDraws,t->city.transparentCulled,t->city.transparentSubmissions,t->city.transparentMaterialRuns,t->city.transparentIndexedFrames);

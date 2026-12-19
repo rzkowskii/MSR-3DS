@@ -9,6 +9,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parents[2] / 'scripts'))
+import msr_native
 from area_routes import load_routes  # noqa: E402
 from area_sky import chunks  # noqa: E402
 import area_barriers  # noqa: E402
@@ -86,9 +88,11 @@ class Point(C.Structure):
 
 def load_gate(workdir):
     source = HERE.parent / 'proto' / 'source' / 'gate.c'
-    lib = Path(workdir) / 'gate.so'
-    subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-ffp-contract=off', '-shared', '-fPIC',
-                    str(source), '-o', str(lib)], check=True, timeout=120)
+    lib = msr_native.library()
+    if lib is None:
+        lib = Path(workdir) / 'gate.so'
+        subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-ffp-contract=off', '-shared', '-fPIC',
+                        str(source), '-o', str(lib)], check=True, timeout=120)
     fn = C.CDLL(str(lib)).gateIntersect
     fn.argtypes = [C.POINTER(Point)] * 5
     fn.restype = C.c_int

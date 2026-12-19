@@ -307,7 +307,11 @@ def stage_roster(pack, folder, retail, catalog, manifest, circuit, race, stage, 
     scene_identity = manifest_identity(manifest)
     for row in rows:
         for roof_key, car_key in (("roof", "car"), ("night_roof", "night_car")):
-            identity = row["ident"], retail.render_model(row["cardef"], row[roof_key]), row["slot"]
+            model = retail.render_model(row["cardef"], row[roof_key])
+            # Match the Garage builder's family without relaxing the exact model, roof or paint check.
+            if scene_identity and scene_identity[1].endswith("_RAC") and model.endswith("_FEC"):
+                model = model[:-4] + "_RAC"
+            identity = row["ident"], model, row["slot"]
             try:
                 row[car_key] = pick_car(identity, catalog, scene_identity)
             except RosterError as error:

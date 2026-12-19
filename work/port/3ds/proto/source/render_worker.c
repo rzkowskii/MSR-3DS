@@ -5,7 +5,7 @@
 
 #define WORKER_CORE 2
 #define WORKER_STACK 32768u   /* qsort of the transparent triangles runs on it */
-#define WORKER_JOBS 8u        /* the renderer has at most two outstanding */
+#define WORKER_JOBS 8u        /* rear view, main view, opponent lighting */
 
 static Thread worker;
 static LightEvent wake, finished;

@@ -102,6 +102,15 @@ bool raceLoadAudio(RaceSounds *out,RaceLoadControl *load,bool audioTestRun,const
 			diagLog("AUDIO engine layers rc=%d bank=%s%s",audioPlayerEngineLayerStatus(),bankRel,audioPlayerEngineSilentWhy());   /* rc<=0: silent, and the line says why */
 		}
 		if (!pollRaceLoad(load)) return false;
+		/* Reserve the engine and weather first. A bank opened by the first
+		 * nearby city emitter otherwise reads the SD card inside a driving tick. */
+		if (out->cityAudioNight>=0) {
+			const unsigned long before=linearSpaceFree();
+			const int added=audioPlayerPreloadCityBanks();
+			diagLog("AUDIO city preload added=%d linear_free before=%lu after=%lu",
+			        added,before,(unsigned long)linearSpaceFree());
+			if (!pollRaceLoad(load)) return false;
+		}
 		char musicRel[64]="audio/music/london_00.msa";
 		selection=fopen(AP("audio/selected_music.txt"),"rb");
 		if (selection) {
@@ -202,6 +211,12 @@ RaceLoadStatus raceCheckLaterStages(const MenusLaunch *launch,const CityDate *sc
 				    packet==ASSET_PACKET_IO ? "race file unreadable" : "race file invalid or mismatched";
 				diagLog("FRONTEND preflight rejected stage=%u circuit=%s reason=%s",slot,circuit,reason);
 				snprintf(stageLoadError,sizeof stageLoadError,"%s: %s",circuit,reason);
+				*error=stageLoadError;
+				return RACE_LOAD_ERROR;
+			}
+			stageError=loadRaceRoof(&stageAssets,circuit,setup.rain,stageVehicleRoot,sizeof stageVehicleRoot);
+			if (stageError) {
+				snprintf(stageLoadError,sizeof stageLoadError,"%s: %s",circuit,stageError);
 				*error=stageLoadError;
 				return RACE_LOAD_ERROR;
 			}
@@ -356,20 +371,9 @@ RaceLoadStatus raceLoadVehicleAndOpponents(const AssetConfig *assets,const char 
 	}
 	if (frontendActive && feFlow.launch.watchDemo) {
 		demoActive = true;
-		CityDate clock;
-		const bool night = readCityAudioDate(&clock) && aiRaceNight(&clock, assets->circuitId);
-		uint8_t groupOpen[CAR_GROUP_MAX];
-		for (int g = 0; g < CAR_GROUP_MAX; g++) groupOpen[g] = feFlow.profile.carGroupOpen[g] ? 1u : 0u;
-		bool ok = feFlow.launch.exhibition
-		    ? (demoPlan = *menus3dsExhibitionPlan(), true)
-		    : feFlow.launch.demoIndex >= 0
-		    ? qrBuildPackDemo(&fePack, feFlow.launch.demoIndex, QR_DEMO_OPTIONS,
-		                      groupOpen, &feFlow.randState, &demoPlan)
-		    : qrBuildQuickDemo(&fePack, assets->circuitId, feFlow.launch.quickOppCar,
-		                       feFlow.launch.quickOppColour, &feFlow.randState, &demoPlan);
-		const char *why = ok ? aiFieldLoadDemo(&aiField, SD_ROOT, ASSET_ROOT, assets->circuitId, night,
-		                                       vehicleRoot, assets->vehicleId, &fePack, &demoPlan)
-		                     : "could not build demo field";
+		const bool night = !strcmp(assets->sceneVariant,"night");
+		const char *why = aiFieldLoadDemo(&aiField, SD_ROOT, ASSET_ROOT, assets->circuitId, night,
+		                                 vehicleRoot, assets->vehicleId, &fePack, &demoPlan);
 		const RaceLoadStatus rivals = useOpponents(why, meshOk, view, load, error);
 		if (rivals != RACE_LOAD_OK) return rivals;
 		/* A single-car demo is valid. Never silently drop the other cars from a larger field. */
@@ -377,7 +381,8 @@ RaceLoadStatus raceLoadVehicleAndOpponents(const AssetConfig *assets,const char 
 			*error = "Demo car or AI data is missing or invalid";
 			return RACE_LOAD_ERROR;
 		}
-		diagLog("WATCH DEMO loaded cars=%d timeout=%.0fs", demoPlan.carCount, (double)demoPlan.timeoutSec);
+		diagLog("WATCH DEMO loaded cars=%d timeout=%.0fs source=%d index=%d viewed=%d",
+		        demoPlan.carCount, (double)demoPlan.timeoutSec, demoPlan.origin, feFlow.launch.demoIndex, demoPlan.viewedCar);
 		return RACE_LOAD_OK;
 	} else if (frontendActive && feFlow.launch.source == MENUS_SRC_QUICK && !feFlow.launch.freeDrive &&
 	           feFlow.launch.quickOppCount > 0) {
@@ -385,7 +390,7 @@ RaceLoadStatus raceLoadVehicleAndOpponents(const AssetConfig *assets,const char 
 		                 feFlow.launch.handicapSec, &qrPlan);
 		CityDate clock;
 		const bool night = readCityAudioDate(&clock) && aiRaceNight(&clock, assets->circuitId);
-		const char *why = aiFieldLoadQuickRace(&aiField, SD_ROOT, ASSET_ROOT, assets->circuitId, night,
+		const char *why = aiFieldLoadQuickRace(&aiField, SD_ROOT, ASSET_ROOT, assets->circuitId, night, eventSetup.rain != 0,
 		                                       vehicleRoot, assets->vehicleId, &fePack, &qrPlan);
 		if (!why) diagLog("QUICK RACE opponents loaded count=%d mode=%u", aiField.count, (unsigned)qrPlan.mode);
 		const RaceLoadStatus rivals = useOpponents(why, meshOk, view, load, error);

@@ -217,13 +217,15 @@ const char *restartCityDrive(Race *race,float routeStartY,bool enteringStage,boo
 		const int32_t seriesElapsedMs=!frontendActive ? 0 :
 		    enteringStage ? feFlow.launch.timedRunCarriedMs : cityKind.elapsedMs;
 		if (frontendActive && !eventSetup.circuitIndex) fsessRaceStartEx(&feStore,&feFlow,isRestart);
-		{	/* E30 (T4, 13 Dec): D+0x30 starts from the garage record's +0x24 (not for a hired car or the Car Challenge, 0.0 there) */
-			const int32_t slot=frontendActive ? savesGetI32(&feStore.profile,SAVES_OFF_CURRENT_SLOT) : -1;
-			const int32_t hired=frontendActive ? savesGetI32(&feStore.profile,SAVES_OFF_HIRED_CAR) : -1;
-			const float garageOdometer=slot>=0 && slot<SAVES_GARAGE_SLOTS ?
-			    savesGetF32(&feStore.profile,SAVES_OFF_GARAGE+(size_t)slot*0x40u+0x24u) : 0.0f;
-			evdStartAt(&cityDistance,evrMileageStart(hired,(int32_t)eventSetup.mode,garageOdometer,0.0f));
-		}
+		/* E30/G11. The staged record is separate from the current garage slot, even on Retry. */
+		const SavesGarageSlot *loan=frontendActive && feFlow.launch.trialKind ? &feFlow.launch.trialCar : NULL;
+		const int32_t slot=frontendActive ? savesGetI32(&feStore.profile,SAVES_OFF_CURRENT_SLOT) : -1;
+		const int32_t hired=loan ? loan->carIdent : frontendActive ? savesGetI32(&feStore.profile,SAVES_OFF_HIRED_CAR) : -1;
+		const float garageOdometer=slot>=0 && slot<SAVES_GARAGE_SLOTS ?
+		    savesGetF32(&feStore.profile,SAVES_OFF_GARAGE+(size_t)slot*0x40u+0x24u) : 0.0f;
+		const float staged=loan ? loan->odometerM : 0.0f;
+		evdStartAt(&cityDistance,evrMileageStart(hired,(int32_t)eventSetup.mode,garageOdometer,staged));
+		if (loan) diagLog("TRIAL start kind=%d hired=%d odometer_m=%.3f",feFlow.launch.trialKind,(int)hired,(double)cityDistance.driven);
 		if (frontendActive && feFlow.launch.raceIndex>=0) {
 			if (!eventSetup.circuitIndex) {
 				SavesRaceRecord r={0};
@@ -239,16 +241,14 @@ const char *restartCityDrive(Race *race,float routeStartY,bool enteringStage,boo
 				        (double)cityEvs.rules.s.startOffset[1],(long)cityEvs.request);
 		} else if (frontendActive && !demoActive && feFlow.launch.source==MENUS_SRC_QUICK &&
 		           !feFlow.launch.freeDrive && feFlow.launch.quickOppCount>0) {
-			evsBegin(&cityEvs,&eventSetup,eventSetup.mode==EVENT_ONE_ON_ONE ? qrPlan.handicapSec : 0,0,0,0);
-			evsSetUnits(&cityEvs,!fsessMenuSettings(&feStore).metric);
-			evsStartCircuit(&cityEvs,&eventSetup,&eventConfig);
+			evsQuickGrid(&cityEvs,&eventConfig,qrPlan.playerStartDelaySec,qrPlan.oppStartDelaySec);
 			diagLog("QUICK RACE grid mode=%u opps=%d delay_player_s=%.1f delay_opp_s=%.1f",
-			        (unsigned)eventSetup.mode,qrPlan.oppCount,(double)qrPlan.playerStartDelaySec,(double)qrPlan.oppStartDelaySec);
-		} else cityEvs.active=false;
+			        (unsigned)eventSetup.mode,qrPlan.oppCount,(double)cityEvs.rules.s.startOffset[0],
+			        (double)cityEvs.rules.s.startOffset[1]);
+		} else cityEvs.active=cityEvs.quickGrid=false;
 		opponentReleaseTick=0;
 		eventRestart(&cityEvent,&eventConfig);
-		{ const int32_t slot=frontendActive ? savesGetI32(&feStore.profile,SAVES_OFF_CURRENT_SLOT) : -1;
-		  hudRaceOdometerReset(slot>=0 && slot<SAVES_GARAGE_SLOTS ? savesGetF32(&feStore.profile,SAVES_OFF_GARAGE+(size_t)slot*0x40u+0x24u) : 0.0f); }   /* X3: V8 odometer */
+		hudRaceOdometerReset(loan ? staged : garageOdometer);
 		eventKindRestart(&cityKind,&eventSetup,&eventConfig,selectedEventTargetMs,seriesElapsedMs);
 		if (eventSetup.mode==EVENT_TIMED_RUN) {
 			diagLog("TIMED RUN clock slot=%u entering=%u elapsed_ms=%ld left_ms=%ld",
@@ -285,8 +285,9 @@ const char *restartCityDrive(Race *race,float routeStartY,bool enteringStage,boo
 		playerConfig.automatic=!g_ctlCfg.manual;
 		if (demoActive) playerConfig.control=0;
 		if (frontendActive) {
-			playerConfig.abs=feStore.settings.abs!=0;
-			playerConfig.automatic=feStore.settings.transmission!=1;
+			const SavesGarageSlot *loan=feFlow.launch.trialKind ? &feFlow.launch.trialCar : NULL;
+			playerConfig.abs=loan ? loan->abs!=0 : feStore.settings.abs!=0;
+			playerConfig.automatic=loan ? loan->transmission!=0 : feStore.settings.transmission!=1;
 			g_ctlCfg.manual=!playerConfig.automatic;
 			diagLog("VSIMCFG menu transmission=%s abs=%d",playerConfig.automatic?"auto":"manual",(int)playerConfig.abs);
 		}
@@ -310,7 +311,7 @@ const char *restartCityDrive(Race *race,float routeStartY,bool enteringStage,boo
 			simDrawOffset=st.y-vehicleSim.spawnGroundY;
 			race->x=st.x;race->y=st.y;race->z=st.z;race->yaw=st.yaw;race->speed=0;
 			simActive=true;
-			retailCamRestart();
+			if (!demoActive) retailCamRestart();
 			diagLog("PHYSICS path=vehicle_sim spawn=%.3f,%.3f,%.3f yaw=%.4f gear=%d draw_offset=%.4f tick_rate=%.1f grip_condition=%d",
 			        st.x,st.y,st.z,st.yaw,(int)st.gear,simDrawOffset,vehicleSim.config.tickRate,(int)vehicleSim.config.gripCondition);
 			if (!eventReady) diagLog("PHYSICS route-only start ground=%.3f",vehicleSim.spawnGroundY);
@@ -345,7 +346,7 @@ const char *restartCityDrive(Race *race,float routeStartY,bool enteringStage,boo
 				/* The original AI drives them or there are none. */
 				const char *brainError=aiRaceStart(&raceCars,&(AiRaceRequest){.packRoot=SD_ROOT,.sceneRoot=ASSET_ROOT,
 				    .setup=eventReady?&eventSetup:NULL,.config=eventReady?&eventConfig:NULL,
-				    .startDelay=cityEvs.active?cityEvs.rules.s.startOffset:NULL,.grid=&collisionGrid});
+				    .startDelay=(cityEvs.active || cityEvs.quickGrid)?cityEvs.rules.s.startOffset:NULL,.grid=&collisionGrid});
 				if (brainError) {
 					diagLog("OPPONENTS none: AI not available: %s",brainError);
 					raceCarsFree(&raceCars);n=1;
@@ -353,7 +354,11 @@ const char *restartCityDrive(Race *race,float routeStartY,bool enteringStage,boo
 				               aiRaceNotes()[0]?aiRaceNotes():"-");
 				opponentInitialCars=n;
 				opponentsActive=demoActive ? (raceCars.brain!=NULL) : (n>1);
-				if (demoActive) demoElapsedSec=0.0f;
+				if (demoActive) {
+					if (!opponentsActive || n!=gridCars) return "Demo AI could not start";
+					demoElapsedSec=0.0f;
+					retailCamRestart();
+				}
 				memset(opponentGateStation,0,sizeof opponentGateStation);
 				for (unsigned i=0;i<3;i++)
 					opponentGateDirection[i]=eventGateRouteDirection(eventConfig.gates[i],&selectedRoute,

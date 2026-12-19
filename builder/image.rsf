@@ -1,0 +1,26 @@
+BasicInfo:
+  Title: MSR3DS
+  ProductCode: CTR-P-MSR3
+  Logo: Homebrew
+
+TitleInfo:
+  Category: Application
+  UniqueId: 0xF4D53
+
+Option:
+  UseOnSD: false
+  FreeProductCode: true
+  MediaFootPadding: false
+  EnableCrypt: false
+  EnableCompress: true
+
+RomFs:
+  RootPath: $(ASSETS)
+
+SystemControlInfo:
+  SaveDataSize: 0KB
+  StackSize: 0x100000
+  RemasterVersion: 0
+
+CardInfo:
+  MediaSize: 4GB

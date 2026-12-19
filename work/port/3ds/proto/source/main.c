@@ -1,4 +1,10 @@
 #include "main_state.h"
+#include "vfs.h"
+#include "save_audio.h"
+#include "handheld_store.h"
+#include "time_trial.h"
+#include "saves_vms.h"
+#include "effects_draw.h"
 
 /* libctru gives the main thread a 32 KiB stack unless this says otherwise (compendium: Halo3DS and AC3DS set
  * 1 MiB). The original frontend pages stack menusFeDraw, feDrawPage and the touch loop's buffers on it. */
@@ -77,6 +83,15 @@ void startGhostPlayback(VehicleSim *sim)
 	}
 }
 
+/* The launch has a separate viewed slot, including anonymous attract races.
+ * A failed load or teardown must never leave the camera pointing at a freed car. */
+static int watchedSlot(void)
+{
+	const int i=demoPlan.viewedCar;
+	return demoActive && opponentsActive && i>0 && i<raceCars.count && i<CAM_SLOTS &&
+	       raceCars.car[i].live && raceCars.car[i].sim ? i : 0;
+}
+
 void retailCamRestart(void)
 {
 	memset(&retailCam,0,sizeof retailCam);
@@ -85,7 +100,9 @@ void retailCamRestart(void)
 	retailCam.blendAlt[0]=retailCam.blendAlt[1]=retailCam.blendAlt[2]=0.8f;
 	cheatsAdjCamApply(&raceCheats,&retailCam);
 	camChaseInit(&retailCam,retailCamObjs);
-	const float *cars[1]={(const float*)vehicleSim.car};
+	const int slot=watchedSlot();
+	const float *cars[1]={(const float*)(slot ? raceCars.car[slot].sim->car : vehicleSim.car)};
+	if (demoActive) retailCam.tvMode[0]=1;
 	camChaseReset(&retailCam,cars,1);
 	retailCamReady=true;
 }
@@ -94,9 +111,12 @@ void retailCamTick(bool finished)
 	if (!retailCamReady) return;
 	uint8_t viewports=1;
 	retailCam.view[0]=retailCamWantView;
-	CamChaseIn in={.player=0,.carMatrix=(const float*)vehicleSim.car,.carHandle=1,.carSlot=0,.carRecord=0,
+	const int slot=watchedSlot();
+	const unsigned char *car=slot ? raceCars.car[slot].sim->car : vehicleSim.car;
+	CamChaseIn in={.player=0,.carMatrix=(const float*)car,.carHandle=(uint32_t)slot+1u,.carSlot=slot,.carRecord=0,
+	    .replayFlag=demoActive,
 	    .paused=0,.finished=finished,.lookBackHeld=retailCamLookBack,.humans=1,.blendAltOn=eventReady && cityEvent.start.go,.tickRate=(eventReady && eventConfig.blanks>0)?eventConfig.refresh/eventConfig.blanks:30.0f};
-	camTvTick(&retailCam,retailCamObjs,&in,vehicleSim.car,&viewports);   /* T6: chase, then trackside after the finish */
+	camTvTick(&retailCam,retailCamObjs,&in,car,&viewports);   /* T6: chase, then trackside after the finish */
 	camFinishFrame(&retailCamObjs[0]);
 	camProbeTick(&retailCam,in.blendAltOn);   /* T6 host probe */
 	camRaceMirrorStep(&retailCam,retailCamObjs,&in,camMirrorOn());
@@ -133,13 +153,41 @@ bool eventVersus(void)
 {
 	return cityEvs.active && (eventSetup.mode==EVENT_ONE_ON_ONE || eventSetup.mode==EVENT_STREET_RACE);
 }
+/* A single writer. Keep the step history off the nested save stack. */
+static SaveAudio saveAudio;
+static void sessionSaveDone(u64 end,int race)
+{
+	saveAudioEnd(&saveAudio,&feStore.fs);
+	if (!saveAudio.count) return;
+	/* A few short records leave room for the result and profile in the race writer. */
+	unsigned peak=0;
+	char buf[336];
+	size_t used=0;
+	for (unsigned i=0;i<saveAudio.count;i++) {
+		if (saveAudio.step[i].ticks>saveAudio.step[peak].ticks) peak=i;
+		int n=snprintf(buf+used,sizeof(buf)-used," %s=%.1f",saveAudio.step[i].name,
+		               (double)saveAudio.step[i].ticks*1000.0/SYSCLOCK_ARM11);
+		if (n<0 || (size_t)n>=sizeof(buf)-used) break;
+		used+=(size_t)n;
+		if (used>sizeof(buf)-64 || i+1==saveAudio.count) {
+			diagLog("PERF SAVESTEPS session=%u race=%d%s",residencyClock.session,race,buf);
+			used=0;
+		}
+	}
+	diagLog("PERF SAVETIMING session=%u race=%d total_ms=%.1f calls=%u refill_ms=%.1f slowest=%s peak_ms=%.1f tail_ms=%.1f",
+	        residencyClock.session,race,(double)(end-saveAudio.start)*1000.0/SYSCLOCK_ARM11,saveAudio.calls,
+	        (double)saveAudio.refill*1000.0/SYSCLOCK_ARM11,saveAudio.step[peak].name,
+	        (double)saveAudio.step[peak].ticks*1000.0/SYSCLOCK_ARM11,(double)(end-saveAudio.last)*1000.0/SYSCLOCK_ARM11);
+}
 /* A CAR CHALLENGE has its own commit (qa/evidence/E10): one call from sessionCommit. */
 static bool sessionCommitCarChallenge(void)
 {
 	if (feFlow.launch.mode!=EVENT_CAR_CHALLENGE || feFlow.launch.raceIndex<0 || feFlow.launch.freeDrive) return false;
 	bool earned=false;
 	if (eventReady) fsessCircuitAttempt(&feStore,&feFlow,eventKindLapBest(&cityKind));
+	saveAudioBegin(&saveAudio,&feStore.fs);
 	const SavesResult res=fsessFinishCarChallenge(&feStore,&feFlow,cityEvent.completed>0,cityEvent.bestMs,cityDistance.lastLap,&earned);
+	sessionSaveDone(svcGetSystemTick(),feFlow.launch.raceIndex);
 	diagLog("CAR CHALLENGE race=%d car=%d slot=%d completed=%u best_ms=%ld target_ms=%ld earned=%u save=%s distance=%.1f",
 	        feFlow.launch.raceIndex,feFlow.carChallengeCar,feFlow.carChallengeSlot,cityEvent.completed,
 	        (long)cityEvent.bestMs,(long)feFlow.launch.targetMs,(unsigned)earned,res==SAVES_OK ? "ok" : "failed",(double)cityDistance.lastLap);
@@ -274,9 +322,10 @@ void sessionCommit(bool abandoned)
 	}
 	diagBeginPhase("frame-autosave-write");
 	SavesRaceProgress before=profileProgress(cr.race);
+	const u32 distanceBefore=feFlow.launch.trialKind ? savesGetU32(&feStore.profile,SAVES_OFF_DISTANCE) : 0;
 	bool recordStored;
 	const u64 commitStart=svcGetSystemTick();
-	if (feFlow.launch.source==MENUS_SRC_TIMEATTACK && eventReady && !feFlow.launch.freeDrive) {
+	if (feFlow.launch.source==MENUS_SRC_TIMEATTACK && eventReady && !feFlow.launch.freeDrive && !feFlow.launch.trialKind) {
 		/* E27/E30 (T4, 13 Dec): the results routine 0x8c0c35dc stores the car's mileage for a garage car, finished or not */
 		const int32_t slot=savesGetI32(&feStore.profile,SAVES_OFF_CURRENT_SLOT);
 		if (slot>=0 && slot<SAVES_GARAGE_SLOTS) {
@@ -297,8 +346,10 @@ void sessionCommit(bool abandoned)
 			        (double)ta.distanceTotal,(unsigned)ta.distanceStored,(unsigned)abandoned);
 		}
 	}
+	saveAudioBegin(&saveAudio,&feStore.fs);
 	SavesResult res=fsessCommitResult(&feStore,&cr,&feFlow,&recordStored);
 	const u64 commitEnd=svcGetSystemTick();
+	sessionSaveDone(commitEnd,cr.race);
 	if (cr.race >= 0) {
 		if (feFlow.result.save != MENUS_RESULT_SAVE_UNCHANGED)
 			feFlow.result.save = res == SAVES_OK ? MENUS_RESULT_SAVE_OK : MENUS_RESULT_SAVE_FAILED;
@@ -308,6 +359,18 @@ void sessionCommit(bool abandoned)
 		fsessSyncFlow(&feStore, &feFlow);
 		feFlow.result.save = MENUS_RESULT_SAVE_FAILED;
 		feFlow.message = "Save uses a different event catalog";
+	}
+	if (feFlow.launch.trialKind && feFlow.pack) {
+		const MenusLaunch *loan=&feFlow.launch;
+		const MenusCircuit *course=menusFindCircuit(feFlow.pack,loan->circuit);
+		const int target=loan->trialKind==MENUS_TRIAL_SPEED && (unsigned)loan->speedCity<MENUS_SPEED_EVENTS ?
+		    feFlow.pack->speedEvent[loan->speedCity].race : course ? course->timeAttackRace : -1;
+		SavesRaceRecord tr={0};
+		const bool found=savesRaceGet(&feStore.profile,target,&tr);
+		diagLog("TRIAL result kind=%d race=%d best_ms=%ld driver=%d stored=%d slot=%ld distance_changed=%d save=%s",
+		        loan->trialKind,target,(long)savesTimeAttackBest(&feStore.profile,target),
+		        found && (tr.flags & 8) ? tr.driver : -1,recordStored,(long)savesGetI32(&feStore.profile,SAVES_OFF_CURRENT_SLOT),
+		        distanceBefore!=savesGetU32(&feStore.profile,SAVES_OFF_DISTANCE),savesResultName(res));
 	}
 	SavesRaceProgress progress=profileProgress(cr.race);
 	if (cr.race >= 0 && feFlow.result.save==MENUS_RESULT_SAVE_OK) {
@@ -476,8 +539,21 @@ void audioCsvLine(const char *text) {if (audioCsv) fprintf(audioCsv,"# %s\n",tex
 static unsigned g_demoTicks;
 
 /* UX1 dashboard data from the live race state (display only; nothing here feeds the simulation). */
-static void fillDash(DashData *d,const Race *race,const VehicleSimState *player,const char *objective,bool highCamera)
+static void fillDash(DashData *d,const Race *race,const VehicleSimState *player,const char *objective,bool bottom)
 {
+	d->demoMode = frontendActive && feFlow.launch.demoMode;
+	d->demoElapsedSec = (float)g_demoTicks / 60.0f;
+	const MenusSpeedRecord *speedRecord=frontendActive && feFlow.launch.trialKind==MENUS_TRIAL_SPEED &&
+	    (unsigned)feFlow.launch.speedCity<MENUS_SPEED_EVENTS ? &feFlow.trials.speed[feFlow.launch.speedCity] : NULL;
+	{ const int taC=frontendActive && feFlow.launch.source==MENUS_SRC_TIMEATTACK && feFlow.selectedCircuit>=0 && feFlow.selectedCircuit<MENUS_MAX_CIRCUITS ? feFlow.selectedCircuit : -1;
+	  AiBrain *hudBrain=aiRaceBrain(&raceCars);
+	  d->hudCovered=hudRaceFill(&d->hud,eventReady ? &cityEvent : NULL,&eventSetup,&cityKind,&(HudRaceInput){.wrongWay=rgWrongWayShown(wwCar)!=0,.scoring=(kudosReady || (eventVersus() && cityEvs.scoreInputs)) && cityKudos.inputsKnown,.hit=cityKudos.contact.cooldown!=0,.styleHeld=cityKudos.style.accumulator,.chain=cityKudos.style.points!=cityKudos.style.anchor,.fieldKnown=!eventSetup.opponentCount || (opponentsActive && opponentGatesMapped),
+	      .recordMs=speedRecord ? speedRecord->best : taC>=0 ? feFlow.timeAttackSavedMs[taC] : 0,
+	      .recordSplits={speedRecord ? speedRecord->splits[0] : taC>=0 ? feFlow.timeAttackSavedSplits[taC][0] : 0,
+	                     speedRecord ? speedRecord->splits[1] : taC>=0 ? feFlow.timeAttackSavedSplits[taC][1] : 0},
+	      .driver0=aiRaceDrivers(&raceCars),.aiClock=hudBrain ? aiRF(&hudBrain->mem,0x8c545718u) : 0.0f,
+	      .rules=cityEvs.active ? &cityEvs.rules.s : NULL,.rulesLap=cityEvs.rules.cars[0].lap,.rulesSplit=cityEvs.rules.cars[0].sector,
+	      .odometerOn=true,.odometerM=hudRaceOdometerValue()}); }
 	d->metric=!frontendActive || feStore.settings.units==1;
 	d->mapHidden=frontendActive && feStore.settings.inGameMap==0;
 	d->speed=fabsf(race->speed)*(d->metric?3.6f:2.2369363f);
@@ -488,6 +564,7 @@ static void fillDash(DashData *d,const Race *race,const VehicleSimState *player,
 	}
 	d->currentMs=d->lastMs=d->bestMs=d->split1Ms=d->split2Ms=-1;
 	d->lap=0;
+	if (!bottom && !eventReady) return;
 	d->phase=frontendActive && feFlow.launch.freeDrive && feFlow.launch.source==MENUS_SRC_CHAPTER
 	    ? "PRACTICE" : "FREE DRIVE";
 	d->circuit=frontendActive && !eventReady ? feFlow.launch.circuit : NULL;
@@ -507,6 +584,8 @@ static void fillDash(DashData *d,const Race *race,const VehicleSimState *player,
 			d->currentMs=cityKind.timeLeftMs;
 		else if (cityEvent.phase==EVENT_RACING) d->currentMs=cityEvent.clock-cityEvent.startMs;
 		else if (cityEvent.phase==EVENT_RESULTS) d->currentMs=cityEvent.lastMs;
+		/* Splits, history, standings and map positions only appear on the lower LCD. */
+		if (!bottom) return;
 		if (cityEvent.completed) d->lastMs=cityEvent.lastMs;
 		if (cityEvent.bestMs!=EVENT_NO_TIME) d->bestMs=cityEvent.bestMs;
 		{ const unsigned rows=eventCompletedLapRows(&cityEvent);
@@ -534,11 +613,11 @@ static void fillDash(DashData *d,const Race *race,const VehicleSimState *player,
 				int32_t reference = 0, measured = 0;
 				if (cityEvent.split > 0 && cityEvent.split <= 2) {
 					unsigned split = cityEvent.split;
-					reference = feFlow.timeAttackSavedSplits[circuit][split - 1];
+					reference = speedRecord ? speedRecord->splits[split - 1] : feFlow.timeAttackSavedSplits[circuit][split - 1];
 					measured = cityEvent.times[eventCompletedLapRows(&cityEvent)][3 - split];
 					d->deltaLabel = split == 1 ? "S1 BEST" : "S2 BEST";
 				} else if (cityEvent.completed > 0) {
-					reference = feFlow.timeAttackSavedMs[circuit];
+					reference = speedRecord ? speedRecord->best : feFlow.timeAttackSavedMs[circuit];
 					measured = cityEvent.lastMs;
 					d->deltaLabel = "LAP BEST";
 				}
@@ -568,10 +647,10 @@ static void fillDash(DashData *d,const Race *race,const VehicleSimState *player,
 	for (int i=1;opponentsActive && i<raceCars.count && d->opponents<DASH_MAX_OPPONENTS;i++) {
 		if (!raceCars.car[i].live) continue;
 		float position[3];vehicleSimGetPosition(raceCars.car[i].sim,position);
+		d->oppCar[d->opponents]=(unsigned)i;
+		d->standingCar[i]=raceCars.car[i].source==RACE_INPUT_GHOST ? "GHOST" : raceCars.car[i].ident;
 		d->oppX[d->opponents]=position[0];d->oppZ[d->opponents]=position[2];d->opponents++;
 	}
-	d->demoMode = frontendActive && feFlow.launch.demoMode;
-	d->demoElapsedSec = (float)g_demoTicks / 60.0f;
 	if (opponentsActive && raceCars.count>1) {
 		unsigned n=raceCars.count>DASH_MAX_OPPONENTS+1 ? DASH_MAX_OPPONENTS+1 : (unsigned)raceCars.count;
 		int rank[DASH_MAX_OPPONENTS+1]={0};
@@ -585,13 +664,6 @@ static void fillDash(DashData *d,const Race *race,const VehicleSimState *player,
 	d->manual=d->gearboxAvailable && !vehicleSim.config.automatic;
 	d->handbrake=player && player->handbrake;
 	d->cameraName=camRaceName();
-	{ const int taC=frontendActive && feFlow.launch.source==MENUS_SRC_TIMEATTACK && feFlow.selectedCircuit>=0 && feFlow.selectedCircuit<MENUS_MAX_CIRCUITS ? feFlow.selectedCircuit : -1;
-	  AiBrain *hudBrain=aiRaceBrain(&raceCars);
-	  d->hudCovered=hudRaceFill(&d->hud,eventReady ? &cityEvent : NULL,&eventSetup,&cityKind,&(HudRaceInput){.wrongWay=rgWrongWayShown(wwCar)!=0,.scoring=(kudosReady || (eventVersus() && cityEvs.scoreInputs)) && cityKudos.inputsKnown,.hit=cityKudos.contact.cooldown!=0,.styleHeld=cityKudos.style.accumulator,.chain=cityKudos.style.points!=cityKudos.style.anchor,.fieldKnown=!eventSetup.opponentCount || (opponentsActive && opponentGatesMapped),
-	      .recordMs=taC>=0 ? feFlow.timeAttackSavedMs[taC] : 0,.recordSplits={taC>=0 ? feFlow.timeAttackSavedSplits[taC][0] : 0,taC>=0 ? feFlow.timeAttackSavedSplits[taC][1] : 0},
-	      .driver0=aiRaceDrivers(&raceCars),.aiClock=hudBrain ? aiRF(&hudBrain->mem,0x8c545718u) : 0.0f,
-	      .rules=cityEvs.active ? &cityEvs.rules.s : NULL,.rulesLap=cityEvs.rules.cars[0].lap,.rulesSplit=cityEvs.rules.cars[0].sector,
-	      .odometerOn=true,.odometerM=hudRaceOdometerValue()}); }
 }
 TickCaptureState captureRaceState(const VehicleSimState *state)
 {
@@ -687,9 +759,9 @@ static bool benchmarkFilePresent(const char *path)
 	return true;
 }
 /* Load one pack and own its race resources through the exit, error or completed benchmark. */
-static const char *selectedAssetIdentity(const AssetConfig *assets, const MenusFlow *flow, const char *circuit)
+static const char *selectedAssetIdentity(const AssetConfig *assets, const MenusFlow *flow, const char *circuit,
+                                         const MenusVehicle *vehicle)
 {
-	const MenusVehicle *vehicle=menusSelectedVehicle(flow);
 	const struct { const char *name, *expected, *actual, *error; } fields[] = {
 		{"circuit", circuit, assets->circuitId, "Wrong circuit in selected pack"},
 		{"car", vehicle ? vehicle->carId : menusVar(flow->pack, "PackedCarId", ""),
@@ -771,6 +843,24 @@ static const char *overlaySharedVehicle(AssetConfig *assets,const MenusVehicle *
 	*assets=merged;
 	return NULL;
 }
+/* E24: every car in Watch Demo is AI-controlled. Resolve the whole field
+ * before loading slot zero so it uses the same paint and physics as the
+ * selected opponent, without disturbing the current garage selection. */
+static bool planDemo(const char *circuit)
+{
+	if (feFlow.launch.exhibition) {
+		demoPlan=*menus3dsExhibitionPlan();
+		return demoPlan.carCount>0;
+	}
+	if (feFlow.launch.demoIndex<0)
+		return qrBuildQuickDemo(&fePack,circuit,feFlow.launch.quickOppCar,feFlow.launch.quickOppColour,
+		                        &feFlow.randState,&demoPlan);
+	uint8_t groupOpen[CAR_GROUP_MAX];
+	for (int g=0;g<CAR_GROUP_MAX;g++) groupOpen[g]=feFlow.profile.carGroupOpen[g] ? 1u : 0u;
+	return qrBuildPackDemo(&fePack,feFlow.launch.demoIndex,
+	                       feFlow.launch.demoMode ? QR_DEMO_ATTRACT : QR_DEMO_OPTIONS,
+	                       groupOpen,&feFlow.randState,&demoPlan);
+}
 const char *loadRaceAssets(AssetConfig *assets,const char *baseRoot,bool frontend,const char *circuit,
                                   const CityDate *rtc,char *sceneRoot,char *vehicleRoot,size_t rootSize)
 {
@@ -832,12 +922,46 @@ const char *loadRaceAssets(AssetConfig *assets,const char *baseRoot,bool fronten
 		return error ? error : qaCamposeCarVerify(assets->vehicleId,assets->vehiclePaintSlot);
 	}
 	if (!frontend) return NULL;
-	const MenusVehicle *vehicle=menusSelectedVehicle(&feFlow);
+	const MenusVehicle *vehicle=menusRaceVehicle(&feFlow);
+	if (feFlow.launch.watchDemo) {
+		if (!planDemo(assets->circuitId)) return "Could not build demo field";
+		const bool night=!strcmp(assets->sceneVariant,"night");
+		const char *slug=qrFindVehicleSlug(&fePack,demoPlan.carIdx[0],demoPlan.colour[0],night,false,NULL);
+		if (slug) {
+			vehicle=NULL;
+			for (int i=0;i<fePack.vehicleCount;i++)
+				if (fePack.vehicles[i].sharedCircuit && !strcmp(fePack.vehicles[i].slug,slug)) {
+					vehicle=&fePack.vehicles[i];
+					break;
+				}
+			if (!vehicle) return "Missing lead car in demo";
+			diagLog("DEMO lead=%s",slug);
+		} else if (feFlow.launch.demoIndex>=0 && fePack.demoGrids[feFlow.launch.demoIndex].count) {
+			return "Missing lead car in demo";
+		}
+	}
 	if (vehicle && vehicle->sharedCircuit) {
 		error=overlaySharedVehicle(assets,vehicle,true,feFlow.pack,false,circuit,vehicleRoot,rootSize);
 		if (error) return error;
 	}
-	return selectedAssetIdentity(assets,&feFlow,circuit);
+	return selectedAssetIdentity(assets,&feFlow,circuit,vehicle);
+}
+/* D35. The race packet supplies the rain flag, after the scene has been
+ * chosen. Use the same check for later circuits before admitting the race.
+ * A showroom choice without a garage record stays exactly as selected. */
+const char *loadRaceRoof(AssetConfig *assets,const char *circuit,bool wet,char *vehicleRoot,size_t rootSize)
+{
+	if (feFlow.launch.watchDemo) return NULL;
+	const MenusVehicle *choice=menusRaceVehicle(&feFlow);
+	if (!choice || !choice->sharedCircuit) return NULL;
+	const bool night=!strcmp(assets->sceneVariant,"night");
+	const int style=fsessRaceRoof(&feStore,&feFlow,choice->carId,wet,night);
+	if (style<0) return NULL;
+	const MenusVehicle *variant=qrRoofVariant(feFlow.pack,choice,style);
+	diagLog("CAR ROOF car=%s wet=%d night=%d preferred=%d model=%s",choice->carId,wet,night,style,variant->renderModel);
+	if (variant==choice) return NULL;
+	const char *error=overlaySharedVehicle(assets,variant,true,feFlow.pack,false,circuit,vehicleRoot,rootSize);
+	return error ? error : selectedAssetIdentity(assets,&feFlow,circuit,variant);
 }
 bool chapterPacketIdentity(const EventSetup *setup,const MenusLaunch *launch)
 {
@@ -861,12 +985,15 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 	sessionError=NULL;
 	residencyBegin(&residencyClock,&residencySessions,svcGetSystemTick(),SYSCLOCK_ARM11);
 	diagStartSession(residencyClock.session);
+	VfsStats vfsStart;
+	vfs_get_stats(&vfsStart);
 	diagPhase("load-manifest");
 	const unsigned long linearAtEntry=linearSpaceFree();
 	unsigned long linearAtReady=0;
 	u64 runStart=0,runEnd=0;
 	bool raceLogDrained=true;
 	unsigned diagFrameNo=0;
+	unsigned viewKey=~0u,viewAttempt=0,viewFrame=0;
 	bool vehicleSubmitLogged=false;
 	unsigned freeDriveViewAttempt=0;
 	unsigned reducedSceneFrames=0;
@@ -951,18 +1078,6 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 			goto cleanup;
 		}
 	}
-	if (strcmp(vehicleRoot,g_sceneRoot)) {
-		PackStatus ps;
-		PackResult pr=packCheckWithProgress(vehicleRoot,PACK_PART_CORE,PACK_VERIFY_VEHICLE,&ps,continueRaceLoad,&load);
-		if (pr==PACK_ERR_CANCELLED) goto loadCancelled;
-		if (pr!=PACK_OK) {
-			static char vehiclePackError[200];
-			packMessage(&ps,vehiclePackError,sizeof vehiclePackError);
-			initError=vehiclePackError;
-			goto cleanup;
-		}
-	}
-	assetPathFrom(vehicleRoot,meshPath,sizeof meshPath,assets.mesh);
 	assetPath(texturePath, sizeof texturePath, assets.texture);
 	assetPath(cityPath, sizeof cityPath, assets.city);
 	assetPath(cityArchivePath, sizeof cityArchivePath, assets.cityTextureArchive);
@@ -975,6 +1090,7 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 	const bool freeDrive=frontendActive && feFlow.launch.freeDrive;
 	const bool timeAttack=frontendActive && feFlow.launch.source==MENUS_SRC_TIMEATTACK;
 	const bool quickRace=frontendActive && feFlow.launch.source==MENUS_SRC_QUICK && !freeDrive;
+	const bool trial=timeAttack && feFlow.launch.trialKind!=0;
 	const bool routeRequired=namedRace || freeDrive || timeAttack || quickRace;
 	const bool circuitBound=assets.routeFnv[0]!='\0';
 	const bool routePreflight=routeRequired || circuitBound;
@@ -1059,12 +1175,23 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 			goto cleanup;
 		}
 		if (legacy) snprintf(eventRel,sizeof eventRel,"selected_event.bin");
-		if (feFlow.launch.watchDemo) {
-			eventConfig.laps = 0;
-			eventConfig.countdownMs = 0;
+		/* Demos have no lap limit. Keep the course's four-second start
+		 * (E4-grid-all-race-kinds, 0x8c0123fc). Releasing ahead of the AI
+		 * clock made the first collision step consume four seconds of travel. */
+		if (feFlow.launch.watchDemo) eventConfig.laps = 0;
+		if (trial || quickRace) {
+			eventSetup.rain=(uint8_t)loadedRain;eventSetup.fog=(uint8_t)loadedFog;
+		}
+		if (trial) {
+			const SavesGarageSlot *car=&feFlow.launch.trialCar;
+			diagLog("TRIAL kind=%d city=%d circuit=%s car=%d paint=%d rain=%d fog=%d staged_m=%.3f",
+			        feFlow.launch.trialKind,feFlow.launch.speedCity,feFlow.launch.circuit,(int)car->carIdent,
+			        (int)car->colourIndex,loadedRain,loadedFog,(double)car->odometerM);
+			/* Log only stock Speed Challenge plates. Trial files can contain personal plates. */
+			if (feFlow.launch.trialKind==MENUS_TRIAL_SPEED)
+				diagLog("TRIAL loan model=%s paint=%d plate=[%.8s]",assets.vehicleId,(int)car->colourIndex,car->registration);
 		}
 		if (quickRace) {
-			eventSetup.rain=(uint8_t)loadedRain;eventSetup.fog=(uint8_t)loadedFog;
 			if (!feFlow.launch.watchDemo && feFlow.launch.quickOppCount > 0) {
 				eventSetup.mode = (uint8_t)(feFlow.launch.quickOppCount == 1 ? EVENT_ONE_ON_ONE : EVENT_STREET_RACE);
 				eventSetup.opponentCount = (uint32_t)feFlow.launch.quickOppCount;
@@ -1075,6 +1202,23 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 		eventRequested=true;
 		if (!pollRaceLoad(&load)) goto loadCancelled;
 	}
+	if (frontendActive) {
+		initError=loadRaceRoof(&assets,feFlow.launch.circuit,(namedRace || quickRace || trial) && eventSetup.rain,
+		                       vehicleRoot,sizeof vehicleRoot);
+		if (initError) goto cleanup;
+	}
+	if (strcmp(vehicleRoot,g_sceneRoot)) {
+		PackStatus ps;
+		PackResult pr=packCheckWithProgress(vehicleRoot,PACK_PART_CORE,PACK_VERIFY_VEHICLE,&ps,continueRaceLoad,&load);
+		if (pr==PACK_ERR_CANCELLED) goto loadCancelled;
+		if (pr!=PACK_OK) {
+			static char vehiclePackError[200];
+			packMessage(&ps,vehiclePackError,sizeof vehiclePackError);
+			initError=vehiclePackError;
+			goto cleanup;
+		}
+	}
+	assetPathFrom(vehicleRoot,meshPath,sizeof meshPath,assets.mesh);
 	/* Explicit GPU probes can still run before the collision grid is required. */
 	const bool collisionPreflight=routePreflight && !gpuProbeRequested(baseAsset("gpu_probe.txt"));
 	float routeStartY=0.0f;
@@ -1142,8 +1286,8 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 	} else {
 		renderCitySetGrassCheat(false,false);
 	}
-	const int weatherRain=(namedRace || quickRace) ? eventSetup.rain : qaCamposeRain();
-	const int weatherFog=(namedRace || quickRace) ? eventSetup.fog : qaCamposeFog();
+	const int weatherRain=(namedRace || quickRace || trial) ? eventSetup.rain : qaCamposeRain();
+	const int weatherFog=(namedRace || quickRace || trial) ? eventSetup.fog : qaCamposeFog();
 	bool cityOk = false;
 	if (renderCityLoadMesh(assets.city[0] ? cityPath : NULL,AP("city_materials.txt"),assets.cityCells[0] ? AP(assets.cityCells) : NULL,weatherRain>=1,&load,&cityOk)!=RACE_LOAD_OK) goto loadCancelled;
 	if (assets.cityTextureArchiveDeclared && !cityOk) {
@@ -1236,7 +1380,8 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 	    residencyClock.session,&initError);
 	if (attachments==RACE_LOAD_CANCELLED) goto loadCancelled;
 	if (attachments!=RACE_LOAD_OK) goto cleanup;
-	const RaceLoadStatus interior=renderCarLoadInterior(&assets,vehicleRoot,qaDisplay.vehicleView,&loadView,&load,&initError);
+	const int tint=frontendActive ? fsessRaceWindows(&feStore,&feFlow,assets.vehicleId) : SAVES_WINDOWS_DEFAULT;
+	const RaceLoadStatus interior=renderCarLoadInterior(&assets,vehicleRoot,qaDisplay.vehicleView,tint,&loadView,&load,&initError);
 	if (interior==RACE_LOAD_CANCELLED) goto loadCancelled;
 	if (interior!=RACE_LOAD_OK) goto cleanup;
 	const RaceLoadStatus carParts=renderCarLoadParts(&assets,vehicleRoot,meshOk,frontendActive,&initError);
@@ -1250,6 +1395,8 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 	{ MsrSettings msr; msrSettingsRead(&feStore.profile, &msr); camMirrorSetProfile(frontendActive && msr.mirror != 0, frontendActive && msr.mirrorLowDetail != 0); }   /* X3: V7 mirror setting */
 	renderFrameSetup(benchmarkRace<0);
 	if (g_exp.exp.frontorder || g_exp.lab) renderCityOrderLoad();
+	renderFramePrimeTextures(&g_exp);
+	if (!pollRaceLoad(&load)) goto loadCancelled;
 	RESIDENCY_MARK("shader");
 	if (!pollRaceLoad(&load)) goto loadCancelled;
 
@@ -1334,8 +1481,10 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 	if (vehicle==RACE_LOAD_CANCELLED) goto loadCancelled;
 	if (vehicle!=RACE_LOAD_OK) goto cleanup;
 	controlsDefaultConfig(&g_ctlCfg);
+	if (frontendActive && load.playerEnabled && !feFlow.launch.demoMode)
+		handheldControls(handheldSession(),&g_ctlCfg);
 	g_ctlState=(ControlsState){0};
-	g_ctlCfg.manual=load.playerEnabled && feStore.settings.transmission==1;
+	g_ctlCfg.manual=load.playerEnabled && (trial ? feFlow.launch.trialCar.transmission==0 : feStore.settings.transmission==1);
 	g_ctlCfg.layout=load.playerEnabled && !benchmarkFilePresent(SD_ROOT "pad3ds.txt") ? fsessMenuSettings(&feStore).controlLayout : 0;   /* T6: pad3ds.txt = developer switch to the "3DS" map */
 	if (meshOk && opponentSpecCount) renderCarPrepareBounds();
 	if (cityDriving) {
@@ -1411,6 +1560,22 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 		}
 		fclose(testRequest);
 	}
+	unsigned eventFrameLimit=3000;
+#ifdef MSR_HOST_SCREEN_TEXT
+	/* Q4 only. Follow the same clearance-adjusted line as the short sweep. Allow
+	 * long Time Attacks to finish without changing the clock or any race rule. */
+	const char *coverageLine=getenv("MSR_HOST_COVERAGE_LINE");
+	const char *timedDriver=getenv("MSR_HOST_TIMED_DRIVER");
+	const bool timedCoverage=(feFlow.launch.circuitCount>1 && eventSetup.mode==EVENT_TIMED_RUN) ||
+	                         (feFlow.launch.circuitCount==1 && eventSetup.mode==EVENT_STREET_RACE);
+	if ((eventTest || (g_qaAutopilot && frontendActive && benchmarkRace<0 && !renderTest &&
+	                   (feFlow.launch.circuitCount>1 || (timedDriver && timedCoverage)))) && coverageLine && !strcmp(coverageLine,"ai")) {
+		if (!aiPathReady) loadOpponentPath();
+		if (aiPathReady && driveRouteFromAiPath(&driveAiRoute,&aiPath,bodyReady ? vehicleContactBody.extent[0] : 0))
+			diagLog("DRIVE coverage ai_path segments=%u length=%.1f",driveAiRoute.count,driveAiRoute.length);
+	}
+	if (eventTest && coverageLine && (!strcmp(coverageLine,"ai") || !strcmp(coverageLine,"route"))) eventFrameLimit=9000;
+#endif
 	/* P1 perf lab: the MSRDRIVE1 request, or the next race the player starts from the menu, when render_exp.txt says "lab". */
 	const bool labRun=g_exp.lab && cityDriving && !glassTest && !eventTest && benchmarkRace<0 && !capture.count &&
 	    (driveTest || (!audioTestRun && frontendActive));
@@ -1441,11 +1606,16 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 	renderLog = renderTest ? fopen(baseAsset("render_test.csv"), "wb") : NULL;
 	if (renderLog) raceWriteRenderHeader(renderLog,eventTest,glassTest);
 
-	if (!raceLoadAudio(&sounds,&load,audioTestRun,assets.circuitId,vehicleRoot,&radio)) goto loadCancelled;
 	effectsWorldLoad(SD_ROOT,g_assetRoot,rootAsset(SD_ROOT,"fog_race.bin"),assets.circuitId,!strcmp(assets.sceneVariant,"night"),1+(int)expectedOpponents,sceneDate);
 	effectsWorldSetTyreSmoke(msrSettingsTyreSmoke(&feStore.profile));
 	effectsWorldCar(SD_ROOT,assets.vehicleId);
 	effectsWorldStartLine(g_assetRoot,eventReady ? eventConfig.gates[0] : NULL,cityDriving ? &collisionGrid : NULL);
+	/* Move the resident textures before audio and scratch compete for the
+	 * same linear heap. Otherwise a busy grid can fall back to drawing
+	 * whole city materials in the mirror, despite ample space after load. */
+	renderFramePlaceTextures(&g_exp);
+	if (!pollRaceLoad(&load)) goto loadCancelled;
+	if (!raceLoadAudio(&sounds,&load,audioTestRun,assets.circuitId,vehicleRoot,&radio)) goto loadCancelled;
 
 	static bool manualReportRequested;
 	diagMark("load-race-setup");
@@ -1499,9 +1669,40 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 		if (qaDisplay.consoleHud) diagLog("QA CHAPTER HUD bottom=console");
 		if (qaDisplay.vehicleView) diagLog("QA CHAPTER scene=vehicle-only while driving");
 	}
+#ifdef MSR_HOST_SCREEN_TEXT
+	/* The diagnostic follower caps speed at 22 m/s. Drive the virtual pad
+	 * with the existing braking controller for Q4 timed runs and street races. */
+	if (timedDriver && g_qaAutopilot && frontendActive && benchmarkRace<0 && !qaReplay && !capture.count &&
+	    timedCoverage &&
+	    driveAiRoute.count && coverageLine && !strcmp(coverageLine,"ai")) {
+		DriveReplaySimConfig config;
+		driveReplaySimConfigForRate(&config,vehicleSim.config.tickRate);
+		/* Preview and braking estimates steer the virtual pad only. */
+		if (!strcmp(timedDriver,"early")) {
+			config.latAccel=15.0f;
+			config.brakeDecel=12.0f;
+			config.previewTime=config.lookPerSpeed=0.28f;
+		} else if (!strcmp(timedDriver,"balanced")) {
+			config.latAccel=14.0f;
+			config.brakeDecel=11.0f;
+			config.previewTime=0.25f;
+			config.lookPerSpeed=0.27f;
+		} else if (!strcmp(timedDriver,"late")) {
+			config.latAccel=14.0f;
+			config.brakeDecel=11.0f;
+			config.previewTime=0.22f;
+			config.lookPerSpeed=0.21f;
+		}
+		qaReplay=malloc(sizeof *qaReplay);
+		if (!qaReplay || driveReplaySimInit(qaReplay,&driveAiRoute,&config)) {
+			initError="Timed Run coverage driver could not prepare the AI line";
+			goto cleanup;
+		}
+		diagLog("DRIVE timed coverage samples=%u profile=%s",qaReplay->count,timedDriver);
+	}
+#endif
 	/* Optional scratch must come after the race's required linear allocations. */
 	renderCityPrepareScratch();
-	renderFramePlaceTextures(&g_exp);
 	if (!pollRaceLoad(&load)) goto loadCancelled;
 	if (benchmarkRace>=0 && !capture.count && kudosReady) {
 		static const char digits[]="0123456789abcdef";
@@ -1525,8 +1726,20 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 	diagBeginRaceLog();
 	diagPhase("run");
 	linearAtReady=linearSpaceFree();
+	VfsStats vfsReady;
+	vfs_get_stats(&vfsReady);
+	diagLog("ARCHIVE LOAD session=%u lookups=%u index_reads=%u index_hits=%u run_reads=%u run_hits=%u data_reads=%u bytes=%llu demo=%d vpak=%u index_bytes=%llu",
+	        residencyClock.session,vfsReady.lookups-vfsStart.lookups,vfsReady.indexReads-vfsStart.indexReads,
+	        vfsReady.indexHits-vfsStart.indexHits,vfsReady.runTableReads-vfsStart.runTableReads,
+	        vfsReady.runTableHits-vfsStart.runTableHits,vfsReady.dataReads-vfsStart.dataReads,vfsReady.dataBytes-vfsStart.dataBytes,(int)demoActive,
+	        vfsReady.archiveVersion,vfsReady.indexBytes-vfsStart.indexBytes);
 	runStart=svcGetSystemTick();
+	HandheldPrefs *handheld=handheldSession();
+	const bool nightPanel=frontendActive && !feFlow.launch.demoMode && !strcmp(assets.sceneVariant,"night") &&
+	    !renderTest && !eventTest && !labRun && benchmarkRace<0 && !capture.count && !qaCamposeActive();
+	if (nightPanel) diagLog("RENDER NIGHT level=%u",handheld->night);
 	RaceCtx rc={
+		.nightLift=nightPanel ? &handheld->night : NULL,
 		.race=&race, .assets=&assets, .load=&load, .radio=&radio, .cityReady=cityOk,
 		.assetsReady=meshOk && (routeRequired || texOk) && (!assets.city[0] || cityOk),
 		.frameNo=&diagFrameNo, .attempt=&timingAttempt, .raceIndex=timingRaceIndex, .ordinaryChapter=ordinaryChapter,
@@ -1549,12 +1762,14 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 	};
 	MenusState touchPage=MENUS_STATE_COUNT;
 	int touchCursor=-1;
+	bool dashboardDirty=true;
 	g_demoTicks=0;
-	{ MsrSettings msr; msrSettingsRead(&feStore.profile, &msr); camFlybyOpen(SD_ROOT "flyby.bin",SD_ROOT "tvcams.bin",assets.circuitId,frontendActive && !msr.flythroughOff && !feFlow.launch.demoMode && cityDriving && !freeDrive && benchmarkRace<0 && !eventTest && !renderTest && !capture.count && !labRun); }   /* T6/X3/X6 */
+	{ MsrSettings msr; msrSettingsRead(&feStore.profile, &msr); camFlybyOpen(SD_ROOT "flyby.bin",SD_ROOT "tvcams.bin",assets.circuitId,frontendActive && !msr.flythroughOff && !demoActive && cityDriving && !freeDrive && benchmarkRace<0 && !eventTest && !renderTest && !capture.count && !labRun); }   /* T6/X3/X6 */
 	TickCounter clk;
 	osTickCounterStart(&clk);
 	const uint32_t loopEntryResumeCount=g_lc.resumeCalls;
 	renderFramePaceStart(renderTest || labRun || benchmarkRace>=0 || capture.count || qaCamposeActive(),&g_exp);
+	u32 demoVblank=C3D_FrameCounter(0);
 	RenderTickState tickNow=raceTickState(&rc);
 	renderInterpHold(&tickNow);
 	for (;;) {
@@ -1573,7 +1788,7 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 		const bool appletResync=lifecycleConsumeResync(&g_lc)!=0;
 		if (appletResync) {
 			renderFrameInvalidate();
-			if (g_dashUi) dash3dsInvalidateMap();
+			if (g_dashUi) { dash3dsInvalidateMap(); dashboardDirty=true; }
 			dt = 1.0f; /* force the suspend catch-up reset below */
 			/* A resume from before Start can leave the frame-clock resync pending. */
 			if (!selectionTimingPending || capture.count || g_lc.resumeCalls!=selectionResumeCount)
@@ -1601,8 +1816,13 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 		bool labAbort=false;
 		bool doRestart=raceReadInput(&input,benchmarkRace,diagFrameNo,labRun,&labAbort);
 		if (frontendActive && feFlow.launch.demoMode) {
-			g_demoTicks++;
-			if ((input.pressed & KEY_START) || (feFlow.launch.demoTimeoutSec > 0.0f && g_demoTicks >= (unsigned)(feFlow.launch.demoTimeoutSec * 60.0f))) {
+			/* Count display ticks at both 30 and 60 fps. Ignore the gap on wake. */
+			const u32 now=C3D_FrameCounter(0);
+			const unsigned limit=(unsigned)(feFlow.launch.demoTimeoutSec*60.0f);
+			if (dt>0.0f) g_demoTicks+=now-demoVblank;
+			demoVblank=now;
+			if (limit && g_demoTicks>limit) g_demoTicks=limit;
+			if ((input.pressed & KEY_START) || (limit && g_demoTicks>=limit)) {
 				diagLog("ATTRACT demo exit ticks=%u circuit=%s", g_demoTicks, feFlow.launch.circuit ? feFlow.launch.circuit : "");
 				sessionEnd=SESSION_FRONTEND;
 				break;
@@ -1644,6 +1864,7 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 		}
 		bool raceMenuFrame=false;
 		bool isPauseRestart=true;
+		if (input.touchX>=0 || input.ctl.camera || input.ctl.viewStep) dashboardDirty=true;   /* raceDashboardInput consumes the tap */
 		raceDashboardInput(&rc,&input,&doRestart,&inspectCity,&inspectRoute,&manualReportReason);
 		if (!g_dashUi && (!frontendActive || feFlow.state==MENUS_RACE) && !(input.pressed & KEY_START)
 		    && (input.held & KEY_SELECT) && (input.pressed & KEY_DDOWN))
@@ -1655,10 +1876,16 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 			timingWindow=TIMING_CLOSED;
 			raceTimingEnabled=false;
 			manualReportRequested=true;
+			/* Preserve the history already on screen before this tap. The
+			 * subsequent ROAD VIEW records the submitted camera and effects. */
+			char history[DASH_TRACE_TEXT];
+			dashTraceText(&rc.frameTrace,history);
+			diagLog("ROAD MARK session=%u attempt=%u frame=%u gap_ms=%.2f history_100us=%s reason=%s",
+			        residencyClock.session,timingAttempt,diagFrameNo,frameGapMs,history,manualReportReason);
 			diagReport(manualReportReason);
 		}
 		if (frontendActive) {
-			if (demoActive) {
+			if (demoActive && !feFlow.launch.demoMode) {
 				demoElapsedSec += dt;
 				if (qrDemoShouldExit(demoElapsedSec, feFlow.launch.demoTimeoutSec, (input.pressed & KEY_START) != 0)) {
 					diagLog("WATCH DEMO exit elapsed=%.1fs start=%d", (double)demoElapsedSec, (int)((input.pressed & KEY_START) != 0));
@@ -1690,28 +1917,34 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 					audioStereoClose(&stereoUi);
 					raceRadioSetStereoPreview(&radio,false);
 				}
-				if (feFlow.state == MENUS_PAUSE && !stereoUi.open && radio.started && (input.pressed & KEY_X)) {
+				const bool tapStereo=feFlow.state==MENUS_PAUSE && !stereoUi.open && radio.started &&
+				    g_dashPage && input.touchX>=0 && !menus3dsButtons(input.pressed) &&
+				    touchPage==feFlow.state && touchCursor==feFlow.cursor &&
+				    dashMenuHit(&g_raceMenuLayout,input.touchX,input.touchY)==DASH_MENU_STEREO;
+				if (feFlow.state == MENUS_PAUSE && !stereoUi.open && radio.started && ((input.pressed & KEY_X) || tapStereo)) {
 					audioStereoOpen(&stereoUi);
 					raceRadioSetStereoPreview(&radio,true);
 					dashMenuInvalidate(&g_raceMenuLayout);
+					diagLog("CAR STEREO open source=%s",tapStereo?"touch":"pad");
+					input.touchX = -1;
 					input.pressed = 0;
 				}
 				if (stereoUi.open) {
-					const AudioStereoAction sa = audioStereoStep(&stereoUi,radio.cdMode,menus3dsButtons(input.pressed));
+					const unsigned buttons=menus3dsButtons(input.pressed);
+					const bool tap=!buttons && g_dashPage && input.touchX>=0;
+					const AudioStereoAction sa = tap ? audioStereoTouch(&stereoUi,radio.cdMode,input.touchX,input.touchY) :
+					                                  audioStereoStep(&stereoUi,radio.cdMode,buttons);
 					if (sa == AUDIO_STEREO_ACT_CLOSE) raceRadioSetStereoPreview(&radio,false);
 					else if (sa == AUDIO_STEREO_ACT_UNPAUSE) { raceRadioSetStereoPreview(&radio,false); menusFlowStep(&feFlow,MENUS_BTN_START); consoleClear(); }
-					else if (sa == AUDIO_STEREO_ACT_SEEK_NEXT) raceRadioSeekNext(&radio);
-					else if (sa == AUDIO_STEREO_ACT_SEEK_PREV) raceRadioSeekPrev(&radio);
-					else if (sa == AUDIO_STEREO_ACT_TO_CD) raceRadioSetCdMode(&radio,true);
-					else if (sa == AUDIO_STEREO_ACT_CD_PLAY) raceRadioCdPlay(&radio);
-					else if (sa == AUDIO_STEREO_ACT_CD_STOP) raceRadioCdStop(&radio);
-					else if (sa == AUDIO_STEREO_ACT_CD_PAUSE) raceRadioCdPause(&radio);
-					else if (sa == AUDIO_STEREO_ACT_TRACK_PREV) raceRadioCdPrevTrack(&radio);
-					else if (sa == AUDIO_STEREO_ACT_TRACK_NEXT) raceRadioCdNextTrack(&radio);
-					else if (sa == AUDIO_STEREO_ACT_CD_PREV) raceRadioCdChangeCd(&radio,-1);
-					else if (sa == AUDIO_STEREO_ACT_CD_NEXT) raceRadioCdChangeCd(&radio,1);
-					else if (sa == AUDIO_STEREO_ACT_TO_RADIO) raceRadioSetCdMode(&radio,false);
-					if (sa != AUDIO_STEREO_ACT_NONE) dashMenuInvalidate(&g_raceMenuLayout);
+					else if (sa != AUDIO_STEREO_ACT_NONE) raceRadioStereoAction(&radio,sa);
+					if (sa != AUDIO_STEREO_ACT_NONE) {
+						AudioStereoStatus st;
+						raceRadioGetStereoStatus(&radio,&st);
+						diagLog("CAR STEREO source=%s action=%d mode=%s station=%d disc=%u track=%u state=%d",
+						        tap?"touch":"pad",(int)sa,st.cdMode?"cd":"radio",st.station+1,
+						        (unsigned)st.cdIndex+1,(unsigned)st.trackIndex+1,(int)st.playState);
+						dashMenuInvalidate(&g_raceMenuLayout);
+					}
 					input.pressed = input.held = 0;
 					input.ctl.steer=input.ctl.pedal=0.0f;input.ctl.camera=false;input.ctl.viewStep=0;input.ctl.lookYaw=input.ctl.lookPitch=0.0f;input.ctl.lookBack=false;
 					dt = 0.0f;
@@ -1788,7 +2021,18 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 			}
 		} else if (input.pressed & KEY_START) break;
 		if ((input.pressed & KEY_DUP) && !input.ctl.viewStep) rc.overlay=!rc.overlay;   /* T6: d-pad up is a camera button in Classic 1..3 */
-		if (input.ctl.camera || input.ctl.viewStep) {highCamera=input.ctl.viewStep ? camRaceStep(input.ctl.viewStep) : camRaceCycle();if (frontendActive) msrSettingsSetLastCamera(&feStore.profile,camRaceView());diagLog("CAMERA view=%d name=%s frame=%u",camRaceView(),camRaceName(),diagFrameNo);}
+		if (input.ctl.camera || input.ctl.viewStep) {
+			if (demoActive) {
+				int tv=retailCam.tvMode[0];
+				camRaceReplayStep(input.ctl.viewStep ? input.ctl.viewStep : 1,&tv);
+				retailCam.tvMode[0]=tv;
+				highCamera=camRaceView()==CAM_RACE_VIEW_HOVER;
+			} else {
+				highCamera=input.ctl.viewStep ? camRaceStep(input.ctl.viewStep) : camRaceCycle();
+				if (frontendActive) msrSettingsSetLastCamera(&feStore.profile,camRaceView());
+			}
+			diagLog("CAMERA view=%d name=%s frame=%u",camRaceView(),camRaceName(),diagFrameNo);
+		}
 		retailCamWantView=camRaceView();
 		if (camDbgCount>0 && simActive) {
 			static unsigned camDbgFrames;
@@ -1978,6 +2222,7 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 		/* The frame's description: everything render_frame draws it from. */
 		RenderFrame scene={.eye=eye,.at=at,.up=up,.drawScene=drawScene,.inspectCity=inspectCity,.cityDriving=cityDriving,
 		    .carReady=meshOk,.vehicleView=qaDisplay.vehicleView,.checkWheels=renderTest,.dashboard=g_dashUi && g_dashPage,
+		    .nightLift=rc.nightLift ? *rc.nightLift : 0,
 		    .cityCutoutRef=assets.cityCutoutRef,.exp=g_exp.exp,
 		    .cars={.player={.record=simActive ? seen->player->car : NULL,.x=seen->race.x,.y=seen->race.y,.z=seen->race.z,
 		                    .yaw=seen->race.yaw,
@@ -2016,8 +2261,8 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 		if (!drawScene && ++reducedSceneFrames==1)
 			diagLog("QA CHAPTER scene first reduced frame=%u",diagFrameNo);
 		/* Read the last SDK queue and CPU samples before submitting another frame. */
-		float completedQueueMs, completedCpuMs;
-		const bool priorFrameSample=renderFrameLastTimes(diagFrameNo,&completedQueueMs,&completedCpuMs);
+		float completedQueueMs, completedCpuMs, completedCommandMs;
+		const bool priorFrameSample=renderFrameLastTimes(diagFrameNo,&completedQueueMs,&completedCpuMs,&completedCommandMs);
 		diagMark("frame-draw");
 		if (renderTest && renderTestFrame==180) {
 			gfxFlushBuffers();
@@ -2038,8 +2283,10 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 		/* T5: fog follows the clock. After renderFrameBegin (the last frame's GPU work is over), before this one's draws. */
 		{CityDate fogNow;if (!assets.fogProfile[0] && !(frontendActive && (feFlow.state==MENUS_PAUSE || feFlow.state==MENUS_CONFIRM)) && readCityAudioDate(&fogNow) && fogRaceRefresh(&sceneFog,&fogNow)) {renderCitySetFog(&sceneFog,RENDER_NEAR,renderFrameFar());if (!(fogRaceChanges()&(fogRaceChanges()-1u))) diagLog("SCENE FOG change=%u clock=%02d:%02d:%02d rgb=%06lx far_entry=%02x",fogRaceChanges(),(int)fogNow.hour,(int)fogNow.minute,(int)fogNow.second,(unsigned long)sceneFog.rgb,(unsigned)sceneFog.coefficient[0]);}}
 		renderFrameDraw(&scene,&carSubmit);
+		if (!scene.dashboard || (frontendActive && feFlow.state != MENUS_RACE)) dashboardDirty=true;
 		if (scene.dashboard) {
 			if (frontendActive && feFlow.state != MENUS_RACE) {
+				rc.frameTrace.count=rc.frameTrace.next=0;
 				touchPage=feFlow.state;
 				touchCursor=feFlow.cursor;
 				MenusViewLines menuLines;
@@ -2051,29 +2298,65 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 					AudioStereoStatus st;
 					raceRadioGetStereoStatus(&radio,&st);
 					audioStereoRender(&stereoUi,&st,menuLines);
-					dash3dsDrawMenu(menuLines,&g_raceMenuLayout,"A Select  L/R Change  B Back","Back");
+					dash3dsDrawStereo(menuLines,&stereoUi,&st);
 				} else {
 					menus3dsRender(&feFlow,menuLines);
-					dash3dsDrawMenu(menuLines,&g_raceMenuLayout,
-					              feFlow.state==MENUS_PAUSE && radio.started ? "A Select  X Car Stereo  B Resume" : menus3dsInputHint(feFlow.state),
-					              menus3dsBackLabel(feFlow.state));
+					if (feFlow.state==MENUS_PAUSE && radio.started)
+						dash3dsDrawPause(menuLines,&g_raceMenuLayout,menus3dsBackLabel(feFlow.state));
+					else dash3dsDrawMenu(menuLines,&g_raceMenuLayout,menus3dsInputHint(feFlow.state),
+					                     menus3dsBackLabel(feFlow.state));
 				}
 			} else {
+				const bool refresh=renderFrameRefreshBottom(dashboardDirty || doRestart || !(dt>0.0f));
 				DashData dd;
 				memset(&dd,0,sizeof dd);
 				char liveObjective[128],liveText[48];
 				const char *shownObjective=raceObjective;
-				if (evsChallengeLive(&cityEvs,liveText,sizeof liveText)) {   /* 0x8c05346e: pass count / lapped */
+				if (refresh && evsChallengeLive(&cityEvs,liveText,sizeof liveText)) {   /* 0x8c05346e: pass count / lapped */
 					snprintf(liveObjective,sizeof liveObjective,"%s  %s",raceObjective,liveText);
 					shownObjective=liveObjective;
 				}
-				fillDash(&dd,&race,player,shownObjective,highCamera);
+				fillDash(&dd,&race,player,shownObjective,refresh);
+				dd.nightPanel=nightPanel;
+				dd.nightLift=scene.nightLift;
+				dashTraceFrame(&rc.frameTrace,doRestart ? 0.0f : dt*1000.0f);
+				if (refresh && rc.livePanel) {
+					dd.trace=&rc.frameTrace;
+					dd.marked=rc.markUntil && svcGetSystemTick()<rc.markUntil;
+					dd.steer=simActive ? vehicleSim.appliedPad.steer : 127;
+					dd.throttle=simActive ? vehicleSim.appliedPad.throttle : 0;
+					dd.brake=simActive ? vehicleSim.appliedPad.brake : 0;
+				}
 				if (camFlybyActive()) { CityDate sys, loc; if (readCityAudioDate(&sys)) { citytimeCityClock(&sys, camFlybyCityGmt(), citytimeHomeGmt(), 0, 0, 30, &loc); dd.flybyHour=(int)loc.hour; dd.flybyMinute=(int)loc.minute; dd.flybyClockValid=true; } }   /* X3: V7 flyby clock */
-				dash3dsDrawRace(renderFrameTarget(),&dd);
+				dash3dsDrawRace(renderFrameTarget(),&dd,refresh);
+				dashboardDirty=false;
 			}
 			renderFrameAfterCitro2d();
 		}
 		renderFrameEnd();
+		/* Correlate the heartbeat and a manual report with the actual
+		 * camera and the submitted main-view road effects. No SD reads
+		 * or per-frame formatted logging in the driving loop. */
+		bool viewChanged=false;
+		if (frontendActive && drawScene && cityDriving && !inspectCity && !camFlybyActive()) {
+			unsigned key=(unsigned)camRaceView() | (scene.nightLift<<8) |
+			             ((unsigned)scene.hideOwnCar<<12) | ((unsigned)(scene.mirror!=NULL)<<13) |
+			             ((unsigned)scene.tvCamera<<14);
+			viewChanged=key!=viewKey || timingAttempt!=viewAttempt;
+			if (viewChanged || diagFrameNo-viewFrame>=120 || manualReportReason) {
+				const unsigned *fx=effectsRoadTriangles();
+				diagLog("ROAD VIEW session=%u attempt=%u frame=%u circuit=%s variant=%s rain=%d fog=%d"
+				        " camera=%s tv=%u mirror=%u hidden=%u lift=%u cars=%u xyz=%.2f,%.2f,%.2f eye=%.2f,%.2f,%.2f"
+				        " shadow_tris=%u tread_tris=%u beam_tris=%u smoke_tris=%u prev_gpu_ms=%.2f marker=%u",
+				        residencyClock.session,timingAttempt,diagFrameNo,assets.circuitId,assets.sceneVariant,
+				        weatherRain,scene.fogLevel,camRaceName(),(unsigned)scene.tvCamera,(unsigned)(scene.mirror!=NULL),
+				        (unsigned)scene.hideOwnCar,scene.nightLift,(unsigned)scene.cars.opponentCount+1,
+				        seen->race.x,seen->race.y,seen->race.z,eye.x,eye.y,eye.z,
+				        fx[FX_SHADOW],fx[FX_TREAD],fx[FX_BEAM],fx[FX_SMOKE],priorFrameSample ? completedQueueMs : -1.0f,
+				        (unsigned)(manualReportReason!=NULL));
+				viewKey=key;viewAttempt=timingAttempt;viewFrame=diagFrameNo;
+			}
+		}
 		if (freeDrive && freeDriveViewAttempt != timingAttempt && drawScene && !inspectCity) {
 			freeDriveViewAttempt=timingAttempt;
 			diagLog("FREE DRIVE VIEW session=%u attempt=%u frame=%u circuit=%s path=%s camera=%s"
@@ -2103,6 +2386,10 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 		}
 		if (saveAfterResultPreview) sessionCommit(false);
 		diagMark("frame-log");
+		const bool drivingFrame=simActive && cityDriving && drawScene && !inspectCity && !raceMenuFrame &&
+		                        !camFlybyActive() && !demoActive && (!eventReady || eventCanDrive(&cityEvent));
+		diagDriveFrame(diagFrameNo,drivingFrame ? timingAttempt : 0,priorFrameSample ? completedQueueMs : -1.0f,
+		               completedCommandMs,viewChanged);
 		diagFrameEnd(diagFrameNo++,priorFrameSample,completedQueueMs,completedCpuMs,C3D_GetCmdBufUsage());
 		if (saveAfterResultPreview)
 			diagLog("PROFILE finish preview submitted frame=%u",diagFrameNo-1);
@@ -2154,7 +2441,7 @@ static int raceSession(int benchmarkRace, bool hostTimingRequested, QaReplayProf
 				fflush(renderLog);
 			}
 			++renderTestFrame;
-			if (eventTest ? (eventFinishFrames>=3 || renderTestFrame>=3000) : (!labRun && renderTestFrame>=360)) break;
+			if (eventTest ? (eventFinishFrames>=3 || renderTestFrame>=eventFrameLimit) : (!labRun && renderTestFrame>=360)) break;
 		}
 
 		soakRunFrame(race.x,race.z,race.speed,input.held);
@@ -2231,15 +2518,9 @@ cleanup:;
 				diagLog("AUDIO radio last voice=%d clip=%s",voice,clip);
 	}
 	if (frontendActive && radio.started) {
-		AudioCdSettings cdBefore, cdAfter;
-		audioCdReadSave(&feStore.profile,&cdBefore);
+		AudioCdSettings cdAfter;
 		raceRadioGetStereo(&radio,&cdAfter);
-		if (cdBefore.radioOn!=cdAfter.radioOn || cdBefore.cdIndex!=cdAfter.cdIndex ||
-		    cdBefore.playMode!=cdAfter.playMode || cdBefore.personalCount!=cdAfter.personalCount ||
-		    memcmp(cdBefore.personalTracks,cdAfter.personalTracks,AUDIO_CD_PERSONAL_MAX)!=0) {
-			audioCdWriteSave(&feStore.profile,&cdAfter);
-			feStore.dirty=true;
-		}
+		menusProfileSetStereo(&cdAfter);
 	}
 	raceRadioStop(&radio);
 	audioReverbFree(&sounds.reverb);
@@ -2362,7 +2643,7 @@ static void lcFlush(void *u)
 	if (frontendActive) fsessPullFlow(&feStore, &feFlow);
 	if (!frontendActive || !feStore.dirty) { diagLog("LIFECYCLE flush skipped (clean)"); return; }
 	diagBeginPhase("lifecycle-flush-write");
-	SavesResult r = fsessSaveNow(&feStore);
+	SavesResult r = fsessSaveIfDirty(&feStore);
 	diagBeginPhase("lifecycle-flush-finish");
 	diagPollReports();
 	diagLog("LIFECYCLE flush save=%s", savesResultName(r));
@@ -2432,6 +2713,20 @@ static bool frontendSoundOn(void)
 	return ctlSoundFromByte(feStore.settings.reserved[CTL_SETTINGS_SOUND_BYTE])!=0;
 }
 
+static const char *trialRequest(MenusFlow *f, MenusTrialRequest op, MenusTrialEntry *out)
+{
+	/* E125. Listing and previewing files also use the card. */
+	dash3dsStopReader();
+	if (op==TRIAL_WRITE) saveAudioBegin(&saveAudio,&feStore.fs);
+	const char *error=timeTrialRequest(&feStore,f,op,out);
+	if (op==TRIAL_WRITE) {
+		saveAudioEnd(&saveAudio,&feStore.fs);
+		diagLog("TRIAL save=%s circuit=%d weather=%d slot=%d",error ? error : "OK",
+		        f->trials.circuit,f->trials.weather,f->trials.slot);
+	}
+	return error;
+}
+
 static void saveFrontendMenu(MenusAction a)
 {
 	if (a == MENUS_ACT_CHEAT_AUTO) {
@@ -2499,16 +2794,40 @@ static void chapterBenchmarkFailed(int race, const char *reason)
 	diagFlush();
 }
 
+static void loadVmsIcon(void)
+{
+	uint8_t art[SAVES_VMS_ART_BYTES + 1];
+	FILE *file = fopen(SD_ROOT "vms_icon.bin", "rb");
+	size_t len = 0;
+	if (file) {
+		len = fread(art, 1, sizeof art, file);
+		if (ferror(file)) len = 0;
+		if (fclose(file)) len = 0;
+	}
+	diagLog("PROFILE VMS icon=%s", savesVmsSetIcon(art, len) ? "single" : "blank");
+}
+
 int main(void)
 {
+#ifdef MSR_ROMFS
+	/* A self-contained cartridge still keeps progress on the emulated SD. */
+	mkdir("sdmc:/3ds", 0777);
+	mkdir(SD_ROOT, 0777);
+	Result imageMount = romfsInit();
+#endif
 #ifdef MSR_HW_BUILD
 	diagInit(SD_ROOT,"msr3ds " MSR_BUILD_ID " HW=1");
 #else
 	diagInit(SD_ROOT,"msr3ds " MSR_BUILD_ID " HW=0");
 #endif
+#ifdef MSR_ROMFS
+	diagLog("IMAGE RomFS mount=%08lx, saves on SD", (unsigned long)imageMount);
+#endif
 	diagSdBench();
 	msrLangBoot(SD_ROOT);
-	gfxInitDefault();
+	/* The lower display already uses RGB565 in both console and C2D paths.
+	 * Request it up front. libctru does not shrink the default BGR8 buffers. */
+	gfxInit(GSP_BGR8_OES,GSP_RGB565_OES,false);
 	{ LcHooks lh = { lcPause, lcResume, lcFlush, NULL }; lifecycleReset(&g_lc, &lh); lifecycleInstall3ds(&g_lc); }
 	renderLoadSetConsole(consoleInit(GFX_BOTTOM, NULL));
 	int benchmarkRace = -1;
@@ -2570,9 +2889,16 @@ int main(void)
 			SavesFs fs;
 			savesFsPosix(&fs);
 			diagPhase("fe-init");
+			if (benchmarkRace < 0 && handheldLoad(&fs,SD_ROOT,handheldSession())) {
+				const HandheldPrefs *pref=handheldSession();
+				diagLog("3DS SETUP loaded screen=%u night=%u pad=%u pedals=%u",
+				        pref->screenSet ? (pref->wide ? 800u : 400u) : 0u,pref->night,pref->pad,pref->pedals);
+			}
 			menus3dsInit(&feFlow, &fePack, SD_ROOT);
+			feFlow.trialRequest=trialRequest;
 			feFlow.packNotice = packRev.notice[0] ? packRev.notice : NULL;
 			diagPhase("fe-store");
+			loadVmsIcon();
 			if (!fsessStoreInit(&feStore, &fs, SD_ROOT)) diagLog("PROFILE: save path too long");
 			/* Car groups and the car -> CAR CHALLENGE race map come from the frontend pack (fsessStoreLoad -> admitCarCatalog).
 			 * An older pack without car rows keeps the 4.7 feed: car_groups.txt, absent or inconsistent = no car unlocks. */
@@ -2731,6 +3057,7 @@ int main(void)
 		snprintf(g_assetRoot, sizeof g_assetRoot, "%s", SD_ROOT);
 		if (launchingDemo) {
 			feFlow.launch.demoMode = false;
+			feFlow.launch.watchDemo = false;
 			feFlow.state = feFlow.attractReturn;
 			feFlow.frames = feFlow.idleFrames = 0;
 			if (end == SESSION_APPLET_EXIT) { appletExitAt = "session"; break; }
@@ -2807,7 +3134,7 @@ int main(void)
 		fsessPullFlow(&feStore, &feFlow);
 		if (feStore.dirty) {
 			diagBeginPhase("exit-save-write");
-			SavesResult r = fsessSaveNow(&feStore);
+			SavesResult r = fsessSaveIfDirty(&feStore);
 			diagBeginPhase("exit-save-finish");
 			diagPollReports();
 			diagLog("PROFILE save (exit)=%s", savesResultName(r));
@@ -2825,6 +3152,10 @@ int main(void)
 	lifecycleUninstall3ds();
 	DiagShutdownResult shutdown=diagShutdown(rc == 0 || appletExitAt != NULL || catalogError != NULL);
 	if (shutdown==DIAG_SHUTDOWN_WORKER_BUSY) return 1;
+#ifdef MSR_ROMFS
+	vfs_reset();
+	if (R_SUCCEEDED(imageMount)) romfsExit();
+#endif
 	gfxExit();
 	return shutdown==DIAG_SHUTDOWN_OK ? rc : 1;
 }

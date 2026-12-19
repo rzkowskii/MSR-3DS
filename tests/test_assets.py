@@ -14,10 +14,11 @@ import pack
 import area_textures
 import frontend_bg_pack as backdrop
 import pica_tex
+import vehicle_plate
 import vpak
 
 
-@unittest.skipUnless(shutil.which("cc"), "requires a host C compiler")
+@unittest.skipUnless(pack.msr_native.host() or shutil.which("cc"), "requires native converters")
 class TextureTests(unittest.TestCase):
     def test_vq_texel_order_and_colour(self):
         palette = struct.pack("<4H", 0xF800, 0x07E0, 0x001F, 0xFFFF) + bytes(2040)
@@ -65,6 +66,13 @@ class PackTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
 
+    def test_runtime_text_has_3ds_line_endings(self):
+        (self.base / "models").mkdir()
+        (self.base / "car_materials.txt").write_bytes(
+            b"MSRM3\r\n0 3 textures/car_0.tex 0\r\n3 6 textures/car_1.tex 1\r\n")
+        self.assertEqual(vehicle_plate.write_plate(self.base, 1), (3, 6))
+        self.assertEqual((self.base / vehicle_plate.NAME).read_bytes(), b"MSRNP1 3 6\n")
+
     def test_vehicle_regions(self):
         for circuit, region in [("STJAMES 27", "uk"), ("PACIFIC 01", "sf"), ("ASAKUSA 11", "jp")]:
             self.assertEqual(pack.assets.vehicle_plate_region(circuit), region)
@@ -86,13 +94,24 @@ class PackTests(unittest.TestCase):
                 pack.verified_files(self.base)
 
     def test_does_not_replace_output(self):
-        for path in (self.base / "existing", self.base / "broken link"):
-            if path.name == "existing":
-                path.mkdir()
-            else:
-                path.symlink_to(self.base / "missing")
-            with self.assertRaisesRegex(ValueError, "new output folder"):
-                pack.build(self.base, path)
+        path = self.base / "existing"
+        path.mkdir()
+        marker = path / "existing save"
+        marker.write_bytes(b"untouched")
+        with self.assertRaisesRegex(ValueError, "new output folder"):
+            pack.build(self.base, path)
+        self.assertEqual(marker.read_bytes(), b"untouched")
+
+    def test_does_not_replace_broken_link(self):
+        path = self.base / "broken link"
+        try:
+            path.symlink_to(self.base / "missing")
+            path.lstat()
+        except OSError as exc:
+            self.skipTest(f"cannot create and inspect a symbolic link here ({exc.errno})")
+        with self.assertRaisesRegex(ValueError, "new output folder"):
+            pack.build(self.base, path)
+        self.assertTrue(path.is_symlink())
 
     def test_archive_against_local_files(self):
         for top in ("circuits", "vehicles"):

@@ -10,6 +10,8 @@ from pathlib import Path
 
 MAGIC = b"MSRVPAK2"
 VERSION = 2
+GROUPED_MAGIC = b"MSRVPAK3"
+GROUPED_VERSION = 3
 HEADER = struct.Struct("<8s6IQQ4I")        # 64 bytes; the last field is the crc32 of the first 60 bytes
 RECORD = struct.Struct("<QIIII")
 RUN = struct.Struct("<II")
@@ -51,6 +53,19 @@ def align(n):
 
 def bucket_of(h):
     return h >> (64 - FANOUT_BITS)
+
+
+def has_grouped_reader(executable):
+    """Local preflight only. The reader includes the VPAK3 magic in its header error."""
+    return GROUPED_MAGIC in Path(executable).read_bytes()
+
+
+def index_bucket(name, h, grouped):
+    if not grouped:
+        return bucket_of(h)
+    depth = 3 if name.startswith("vehicles/") else 2
+    prefix = "/".join(name.split("/", depth)[:depth])
+    return path_hash(prefix) & (FANOUT_SLOTS - 1)
 
 
 def crc32(data, value=0):
@@ -100,10 +115,12 @@ class Vpak:
             raise VpakError("truncated archive (no header)")
         (magic, version, chunk, count, run_count, chunk_count, data_end, index_offset, total,
          _r0, _r1, _r2, header_crc) = HEADER.unpack_from(data)
-        if magic != MAGIC:
-            raise VpakError("bad magic (not a VPAK2 archive)")
-        if version != VERSION:
-            raise VpakError("unsupported version %d" % version)
+        if magic not in (MAGIC, GROUPED_MAGIC):
+            raise VpakError("bad magic (expected VPAK2 or VPAK3)")
+        self.grouped = magic == GROUPED_MAGIC
+        if version != (GROUPED_VERSION if self.grouped else VERSION):
+            raise VpakError("unsupported version %d for %r" % (version, magic))
+        self.version = version
         if header_crc != crc32(data[:HEADER.size - 4]):
             raise VpakError("header crc mismatch")
         if total != len(data):
@@ -122,7 +139,8 @@ class Vpak:
         fanout = struct.unpack_from("<%dI" % (FANOUT_SLOTS + 1), data, index_offset)
         if fanout[0] != 0 or fanout[-1] != count or any(b < a for a, b in zip(fanout, fanout[1:])):
             raise VpakError("bad fan-out table")
-        if struct.unpack_from("<I", data, crc_at)[0] != crc32(data[index_offset:crc_at]):
+        (index_crc,) = struct.unpack_from("<I", data, crc_at)
+        if index_crc != crc32(data[index_offset:crc_at]):
             raise VpakError("index crc mismatch")
         self.fanout = fanout
         self.records = [RECORD.unpack_from(data, records_at + RECORD.size * i) for i in range(count)]
@@ -131,7 +149,8 @@ class Vpak:
         names_end = names_at + 4 + names_len
         if names_end + 4 != len(data):
             raise VpakError("names section does not end the file")
-        if struct.unpack_from("<I", data, names_end)[0] != crc32(data[names_at + 4:names_end]):
+        seed = index_crc if self.grouped else 0
+        if struct.unpack_from("<I", data, names_end)[0] != crc32(data[names_at + 4:names_end], seed):
             raise VpakError("names crc mismatch")
         text = data[names_at + 4:names_end].decode("utf-8")
         if text and not text.endswith("\n"):
@@ -209,20 +228,20 @@ class Vpak:
     def verify(self):
         """Return a list of problems (empty when the archive is sound)."""
         problems = []
-        last = -1
+        last = (-1, -1)
+        counts = [0] * (FANOUT_SLOTS + 1)
         for name, (h, size, crc, a, b) in zip(self.names, self.records):
             if path_hash(name) != h:
                 problems.append("hash does not match name %r" % name)
-            if h <= last:
+            bucket = index_bucket(name, h, self.grouped)
+            counts[bucket + 1] += 1
+            if (bucket, h) <= last:
                 problems.append("index not strictly sorted at %r" % name)
-            last = h
+            last = bucket, h
             if size == DIR_SIZE and (crc or a or b):
                 problems.append("directory record with data: %r" % name)
             elif size == 0 and (crc or a or b):
                 problems.append("empty file with data: %r" % name)
-        counts = [0] * (FANOUT_SLOTS + 1)
-        for record in self.records:
-            counts[bucket_of(record[0]) + 1] += 1
         running = 0
         for i in range(FANOUT_SLOTS + 1):
             running += counts[i]
@@ -460,7 +479,7 @@ def collect_loose(pack_dir):
                 key = "%s/%s" % (base, name)
                 check_key(key)
                 if path.stat().st_size >= DIR_SIZE:
-                    raise VpakError("file too large for VPAK2: %s" % key)
+                    raise VpakError("file too large for VPAK: %s" % key)
                 files[key] = path
     return files, dirs
 
@@ -487,7 +506,7 @@ def gather_sources(pack_dir, merge):
     return sources, dirs, old
 
 
-def layout_tables(keys, dirs, described, plan):
+def layout_tables(keys, dirs, described, plan, grouped=False):
     """Records, run table and names for the sorted file keys: returns (ordered [(name, record)], runs, names bytes)."""
     records = {}
     run_table = []
@@ -511,7 +530,7 @@ def layout_tables(keys, dirs, described, plan):
         other = by_hash.setdefault(record[0], name)
         if other != name:
             raise VpakError("path hash collision: %r and %r both hash to %016x" % (other, name, record[0]))
-    ordered = sorted(records.items(), key=lambda item: item[1][0])
+    ordered = sorted(records.items(), key=lambda item: (index_bucket(item[0], item[1][0], grouped), item[1][0]))
     names = "".join(name + "\n" for name, _ in ordered).encode("utf-8")
     return ordered, run_table, names
 
@@ -534,7 +553,7 @@ def refuse_to_drop_entries(pack_dir, out_path, loose_keys):
 
 
 def build(pack_dir, out_path=None, merge=False, chunk=DEFAULT_CHUNK, min_run=DEFAULT_MIN_RUN, jobs=8, replace=False,
-          check=None):
+          check=None, grouped=False):
     """Write pack_dir/msr.vpak (or out_path) atomically. Returns the path written.
 
     `check(temp_path)` runs on the finished file before it is moved into place; it raises to abort, and then the old
@@ -552,23 +571,26 @@ def build(pack_dir, out_path=None, merge=False, chunk=DEFAULT_CHUNK, min_run=DEF
         keys = _sorted_keys(sources)
         described = describe_all([sources[k] for k in keys], chunk, jobs)
         plan = plan_layout(described, chunk, min_run)
-        ordered, run_table, names = layout_tables(keys, dirs, described, plan)
+        grouped = grouped or (old is not None and old.grouped)
+        ordered, run_table, names = layout_tables(keys, dirs, described, plan, grouped)
         fanout, running, counts = [], 0, [0] * (FANOUT_SLOTS + 1)
-        for _, record in ordered:
-            counts[bucket_of(record[0]) + 1] += 1
+        for name, record in ordered:
+            counts[index_bucket(name, record[0], grouped) + 1] += 1
         for c in counts:
             running += c
             fanout.append(running)
         index = (struct.pack("<%dI" % len(fanout), *fanout) + b"".join(RECORD.pack(*record) for _, record in ordered) +
                  b"".join(RUN.pack(*run) for run in run_table))
-        tail = index + struct.pack("<I", crc32(index)) + struct.pack("<I", len(names)) + names + \
-            struct.pack("<I", crc32(names))
+        index_crc = crc32(index)
+        tail = index + struct.pack("<I", index_crc) + struct.pack("<I", len(names)) + names + \
+            struct.pack("<I", crc32(names, index_crc if grouped else 0))
         index_offset = align(plan.data_end)
         total = index_offset + len(tail)
         if total >= MAX_ARCHIVE:
             raise ArchiveTooLarge("archive would be %d bytes; keep it under 2 GiB (the console reads sizes as signed 32-bit)"
                             % total)
-        header = HEADER.pack(MAGIC, VERSION, chunk, len(ordered), len(run_table), plan.unique_chunks,
+        magic, version = (GROUPED_MAGIC, GROUPED_VERSION) if grouped else (MAGIC, VERSION)
+        header = HEADER.pack(magic, version, chunk, len(ordered), len(run_table), plan.unique_chunks,
                              plan.data_end, index_offset, total, 0, 0, 0, 0)
         header = header[:-4] + struct.pack("<I", crc32(header[:-4]))
 

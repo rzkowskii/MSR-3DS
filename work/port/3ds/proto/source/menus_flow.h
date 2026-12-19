@@ -35,6 +35,7 @@ typedef enum {
 	MENUS_CONFIRM, MENUS_RECORD_DETAIL, MENUS_PRACTICE_STAGES, MENUS_CONTROLS, MENUS_CAR_CHALLENGE,
 	MENUS_CHEATS, MENUS_SAVE_SELECT, MENUS_PLAYER_DETAILS, MENUS_NAME_ENTRY, MENUS_FILE_SAVE, MENUS_SAVING,
 	MENUS_ENDGAME, MENUS_CREDITS, MENUS_CAR_OPTIONS,
+	MENUS_INTERNET, MENUS_SPEED_CAR, MENUS_SPEED_CITY, MENUS_TRIAL_CREATE, MENUS_TRIAL_SELECT,
 	MENUS_STATE_COUNT
 } MenusState;
 
@@ -47,7 +48,8 @@ typedef enum {
 	MENUS_ACT_CHEAT_AUTO,    /* CHEATS "AUTO": main.c applies 0x8c05cad4 unlock pass on live profile */
 	MENUS_ACT_CHALL_SKIP,    /* PRERACE Car Challenge with CHALL on: award car directly into slot */
 	MENUS_ACT_ADJCAM,        /* PAUSE custom camera parameter changed: apply preset 5 & blendAlt */
-	MENUS_ACT_RESET_GHOST    /* PAUSE GHOST ATTACK "Reset ghost car" (0x8c0ad1d4, E24) */
+	MENUS_ACT_RESET_GHOST,   /* PAUSE GHOST ATTACK "Reset ghost car" (0x8c0ad1d4, E24) */
+	MENUS_ACT_STEREO         /* Open the native CD/Radio player over Options. */
 } MenusAction;
 
 /* Menu sound cues for processed widget actions (qa/AUDIO.md, lanes/audio-assets-20261203/README.md "Menu samples and
@@ -113,7 +115,7 @@ typedef enum { MENUS_RESULT_CONTINUE, MENUS_RESULT_RETRY, MENUS_RESULT_COUNT } M
 typedef enum { MENUS_RESULT_SAVE_HIDDEN, MENUS_RESULT_SAVE_OK, MENUS_RESULT_SAVE_FAILED,
                MENUS_RESULT_SAVE_UNCHANGED } MenusResultSave;
 typedef enum { MENUS_OPT_SETTINGS, MENUS_OPT_RECORDS, MENUS_OPT_DEMOS, MENUS_OPT_RADIO, MENUS_OPT_CHEATS, MENUS_OPT_BACK, MENUS_OPT_COUNT } MenusOptItem;
-/* Options in the original's order (0x8c0585b8). CD/RADIO PLAYER is not ported: shown, never selectable. The port's Controls
+/* Options in the original's order (0x8c0585b8). CD/RADIO PLAYER needs a radio pack. The port's Controls
  * page is not an item of the original's list: X opens it (the original keeps controller settings inside SETTINGS). */
 typedef enum {
 	MENUS_SETTING_UNITS, MENUS_SETTING_TRANSMISSION, MENUS_SETTING_ABS,
@@ -184,6 +186,29 @@ typedef struct {
 	char recordDriver[MENUS_MAX_EVENTS][13];            /* P+0x3fe8 driver name */
 } MenusProfile;
 
+/* Offline items of 0x8c0b252c. Files are named MSRCHALL.xyz. The staging
+ * record belongs to one race and never replaces the player's current garage slot. */
+enum { MENUS_TRIAL_SPEED = 9, MENUS_TRIAL_FILE = 10, MENUS_TRIAL_MAX = 64 };
+typedef enum { TRIAL_LIST, TRIAL_WRITE, TRIAL_READ, TRIAL_BORROW } MenusTrialRequest;
+typedef struct {
+	SavesGarageSlot car;
+	const MenusVehicle *vehicle;
+	int circuit, weather;
+} MenusTrialEntry;
+typedef struct {
+	int32_t best, record, splits[2];
+	char driver[SAVES_NAME_BYTES + 1];
+} MenusSpeedRecord;
+typedef struct {
+	int circuit, weather, slot, letter, speedCar, count;
+	bool picking, truncated;
+	char name[4], files[MENUS_TRIAL_MAX][4];
+	MenusSpeedRecord speed[MENUS_SPEED_EVENTS];
+	MenusTrialEntry preview;
+} MenusTrials;
+enum { TRIAL_CIRCUIT, TRIAL_WEATHER, TRIAL_CAR, TRIAL_NAME, TRIAL_SAVE, TRIAL_BACK, TRIAL_ROWS };
+enum { INTERNET_TRIALS, INTERNET_SPEED, INTERNET_CREATE, INTERNET_BROWSER, INTERNET_BACK, INTERNET_ROWS };
+
 typedef struct {
 	MenusSource source;
 	int raceIndex;           /* global race index, -1 for quick race / time attack */
@@ -199,13 +224,15 @@ typedef struct {
 	int handicapSec;         /* ONE ON ONE: seconds, positive = the player starts later. */
 	int requestValue;        /* STREET RACE place/points or CHALLENGE speed chosen, 0 = default */
 	int quickHour;           /* Quick Race time of day, 0 = real time */
-	int rain, fog;           /* Quick Race weather pair (modes_rules.h) */
+	int rain, fog;           /* Quick Race or loaded trial (modes_rules.h) */
+	int trialKind, speedCity;
+	SavesGarageSlot trialCar; /* +0x24 is the staged start mileage for kind 10 */
 	int quickOppCount;       /* SP Quick Race opponents 0..5 (E24 sec 1) */
 	int32_t quickOppCar[5];  /* packed CARS.INI indices */
 	int32_t quickOppColour[5];
 	bool exhibition;         /* true with watchDemo: the garage EXHIBITION (E27); the plan is the platform's (menus3dsExhibitionPlan) */
-	bool watchDemo;          /* true: live AI-only WATCH DEMO / Options Demo (E24 sec 2) */
-	int demoIndex;           /* pack->demos[] index when watchDemo from Options, -1 for Quick Race */
+	bool watchDemo;          /* true: live AI-only WATCH DEMO, Options, attract or exhibition (E24 sec 2) */
+	int demoIndex;           /* pack->demos[] index for Options or attract, -1 for Quick Race and exhibition */
 	float demoTimeoutSec;    /* seconds until auto-exit (90.0f for TESTING) */
 	bool ghostAttack;        /* Time Attack with MSRGHOST recording/playback (E24 sec 3) */
 	bool ghostSolid;         /* false = Ghostly (0x60), true = Solid distance ramp (0x8c0369e8) */
@@ -292,6 +319,7 @@ typedef struct MenusFlow {
 	CaoCar carDef;
 	CaoRow carRows[CAO_ROWS_MAX];
 	int carRowCount, carPreviewRoof;
+	int tintRow;                 /* one-based parent row while the WINDOWS list is open, zero otherwise */
 	bool carRecStaged;
 	bool jokerArmed;           /* 0x8c1a3f94 transient RAM: armed for next Chapter race */
 	int discardSlot;           /* garage slot pending DISCARD CAR confirm, -1 none */
@@ -304,6 +332,9 @@ typedef struct MenusFlow {
 	MenusConfirmKind confirm;
 	MenusState confirmYes, confirmNo;
 	MenusLaunch launch;
+	MenusTrials trials;
+	const MenusVehicle *trialVehicle;
+	const char *(*trialRequest)(struct MenusFlow *, MenusTrialRequest, MenusTrialEntry *);
 	MenusRaceResult result;
 	int32_t timeAttackBestMs[MENUS_MAX_CIRCUITS];  /* Best available, indexed by circuit. */
 	int32_t timeAttackSavedMs[MENUS_MAX_CIRCUITS];
@@ -333,6 +364,8 @@ typedef struct MenusFlow {
 	bool (*scoreCheck)(const struct MenusFlow *flow, int race, const char *carId);
 	/* areas = circuit-name prefixes in catalog order (City Select) */
 	int areaCount;
+	int areaOpen[MENUS_MAX_AREAS];  /* Current mode's circuit count, refreshed on entry. */
+	int areaPreview[MENUS_MAX_AREAS]; /* Catalog index the circuit list opens on, or -1. */
 	char areaNames[MENUS_MAX_AREAS][16];
 	/* remembered cursors: retail keeps them in 0x8c189018 (home), 0x8c189020 (chapters), chapter flags +4 (events) */
 	int savedCursor[MENUS_STATE_COUNT];
@@ -351,6 +384,7 @@ typedef struct MenusFlow {
 	const char *packNotice;   /* pack data_rev differs (packstamp.h), or NULL; shown on Home */
 	MenusCue cue;             /* latest processed-action cue; the caller drains it with menusFlowTakeCue */
 	/* profile pages */
+	bool stereoAvailable;     /* Options has the music player and the native touch screen */
 	bool profilePages;        /* set by the caller: Single Player opens the save select page */
 	bool profileFile;         /* the card holds a save the game can load */
 	bool profileHeld;         /* the profile is bound to no save file (0x8c1857ac == -1): Home then has SAVE GAME */
@@ -368,6 +402,7 @@ int menusQuickLapCount(int count);
 /* Returns the pending cue and clears it (SELECT outranks NAVIGATE when both happen in one step). */
 MenusCue menusFlowTakeCue(MenusFlow *flow);
 const MenusVehicle *menusSelectedVehicle(const MenusFlow *flow);
+const MenusVehicle *menusRaceVehicle(const MenusFlow *flow);
 /* Region-specific car files for a shared-circuit Garage entry. */
 bool menusVehicleRegionPath(const MenusVehicle *vehicle, const char *root, const char *circuit,
                            const char *file, char *out, size_t size);
@@ -402,6 +437,9 @@ const char *menusFlowSelectedCircuit(const MenusFlow *flow);
 int menusPracticeItem(const MenusFlow *flow);
 int menusPauseGhostItem(const MenusFlow *flow);
 int menusQuickOppCount(const MenusFlow *flow);
+/* The row list and the touch panel share the same race settings and slot rules. */
+void menusQuickAdjust(MenusFlow *flow, int row, unsigned pressed);
+int menusQuickFill(MenusFlow *flow);
 const char *menusPracticeBlocker(const MenusFlow *flow, int stage, MenusPackProbe probe, void *user);
 bool menusTimeAttackCircuitAvailable(const MenusFlow *f, const MenusCircuit *circuit);
 /* Drive one existing menu step toward a Chapter event from BOOT. On refusal, return
@@ -419,6 +457,10 @@ void menusFlowRaceFinished(MenusFlow *flow, const MenusRaceResult *result);
 /* Rules mirrored from FUN_8c0194ac (FRONTEND-SAVE.md 3.3 steps 1 and 3). */
 void menusApplyUnlocks(MenusProfile *profile, const MenusPack *pack);
 bool menusEventAvailable(const MenusFlow *flow, int raceIndex);
+typedef struct {
+	int32_t timedRunDefaultMs, timedRunLimitMs, hotlapDefaultMs, hotlapTargetMs;
+} MenusEventTimes;
+MenusEventTimes menusEventTimes(const MenusFlow *flow, int raceIndex);
 const char *menusRecordOutcome(const MenusFlow *flow, int raceIndex);
 bool menusChapterEnabled(const MenusFlow *flow, int chapter);
 /* Home draws SAVE GAME only while the profile is bound to no file (0x8c058920; V9 4a). Without the profile pages
@@ -457,6 +499,7 @@ const char *menusCheatLabel(const char *code);
 /* 0x8c05f868: clear transient cheats (SILLY, GRASS, BUBBLE) on return to frontend. */
 void menusCheatsResetAfterRace(MenusFlow *flow);
 const char *menusAreaName(const MenusFlow *flow, int area);
+int menusNextOpenArea(const MenusFlow *flow);
 /* The character of a keyboard cell; 0 for SPC, DEL and END. */
 char menusKeyChar(int cell);
 /* Whether the file save page of this state offers item i (MENUS_FILE_*). */

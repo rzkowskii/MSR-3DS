@@ -12,6 +12,7 @@
 /* packRoot ends with '/'. Made by tools/shadow_skid_pack.py. The textures are common to all circuits, so
  * the root is the pack's top folder, not a circuit sub-pack. */
 bool effectsShadowSkidLoad(const char *packRoot);
+void effectsShadowSkidPlaceVram(bool night);
 void effectsShadowSkidUnload(void);
 /* Race start and restart. */
 void effectsShadowSkidReset(void);

@@ -14,7 +14,7 @@ uint32_t reflectionIntensity(uint32_t lighting,float distanceMetric,bool selecte
 /* Source object +0x4f8 visibility fade; limit is already mode-adjusted. */
 float reflectionVisibility(float distanceSquared,float limitSquared);
 /* Original HighMap basis: half vector, sideways axis, orthogonal up axis.
- * Matrix is the source column-major object transform; output is three rows. */
+ * Matrix uses the exported mesh axes and the unshifted car origin. Output is three rows. */
 bool reflectionHighlightBasis(const float transform[16],const float eye[3],
                               const float light[3],float basis[9]);
 /* Outputs intensity, U, V; preserves signed intensity and unshifted UVs. */

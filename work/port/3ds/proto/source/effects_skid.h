@@ -4,6 +4,7 @@
 #ifndef MSR_EFFECTS_SKID_H
 #define MSR_EFFECTS_SKID_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "effects_vertex.h"
@@ -53,8 +54,8 @@ void skidReleaseCar(Skid *skid, unsigned car);
 /* Once per race tick after the vehicle step, never while paused. records[i] is car i's native 0x508-byte
  * record (NULL: car not in the race); cameraX is view 0's camera. Cars far in X with no live strip only
  * remember where they are. Also stands in for the SPRAY task's copy of wheel slip into car+0x45c (tyre
- * smoke setting on, the default). */
-void skidTick(Skid *skid, const uint8_t *const records[], unsigned count, float cameraX);
+ * smoke setting on, the default). Returns true if the render geometry may have changed. */
+bool skidTick(Skid *skid, const uint8_t *const records[], unsigned count, float cameraX);
 
 /* The original's weather fade (cars and marks): 1 when fog is 0 (or unknown); fog is the race's Fog level
  * 1 or 2 ([0x8c1a3f38]). The 1/3 draw-distance branch ([0x8c53b73c], meaning unknown) is the divideBy3 flag. */
@@ -64,7 +65,24 @@ float skidFogFade(const float point[3], const float camera[3], int fog, int divi
  * (0: slot empty), at most capacity; origin receives the head's start point. */
 unsigned skidStripVertices(const Skid *skid, unsigned strip, const float camera[3], int fog, int divideBy3,
                            float origin[3], SkidStripVertex *out, unsigned capacity);
-/* All strips as a world space triangle list for effectsDrawTriangles. divideBy3 is the TV-camera flag
+/* One pair at the start of each strip, then one new pair per segment.
+ * Rebuild only after reset or a changed tick. Neither view owns this storage. */
+enum { SKID_VERTICES = 2 * (SKID_NODES + SKID_STRIPS), SKID_CORNERS = 6 * SKID_NODES };
+typedef struct {
+    EffectVertex vertices[SKID_VERTICES];
+    uint16_t indices[SKID_CORNERS];
+    uint16_t first[SKID_STRIPS + 1];
+    float fade[SKID_STRIPS];
+    unsigned count, corners;
+} SkidMesh;
+
+void skidMeshBuild(SkidMesh *mesh, const Skid *skid);
+/* Update the per-strip fog levels in place. Main uses mesh->indices. For a
+ * positive distance limit write the surviving indices to clipped[SKID_CORNERS]. */
+unsigned skidMeshView(SkidMesh *mesh, const Skid *skid, const float camera[3], int fog, int divideBy3,
+                      float limit, uint16_t *clipped);
+
+/* Reference triangle list for host comparisons. divideBy3 is the TV-camera flag
  * ([0x8c53b73c + 4*view] != 0, 0x8c03d8b4). Returns a multiple of 3. */
 size_t skidTriangles(const Skid *skid, const float camera[3], int fog, int divideBy3, EffectVertex *out,
                      size_t capacity);

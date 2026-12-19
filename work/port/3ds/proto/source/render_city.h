@@ -25,7 +25,8 @@ typedef struct {
 	unsigned cellViews, cellFallbacks;
 	unsigned orderViews;    /* "frontorder": views reordered, and the draws that left their place in mesh order */
 	unsigned long long orderMoved;
-	unsigned long long cellNodes, cellCorners, cellBackCorners;   /* back: left out before the GPU */
+	unsigned long long cellNodes, cellCorners, cellBackCorners, cellOutsideCorners;
+	unsigned long long cellPlanned, cellWritten, mirrorPlanned, mirrorWritten;
 	u32 cellPeakCorners;
 	unsigned long long transparentDraws, transparentCulled, transparentSubmissions, transparentMaterialRuns, transparentIndexedFrames;
 	unsigned transparentSortCalls, transparentAlreadyOrdered;
@@ -109,11 +110,13 @@ void renderCityDrawHorizonOpaque(RenderState *rs,const C3D_Mtx *view,const Rende
 void renderCityDrawHorizonTransparent(RenderState *rs,const C3D_Mtx *view,const RenderExp *exp);
 void renderCityDrawHorizonFallback(RenderState *rs,const C3D_Mtx *horizonProjection,const C3D_Mtx *view,
     const RenderExp *exp);
-void renderCityDrawOpaque(const RenderExp *exp,int cutoutRef);
-void renderCityDrawTransparent(RenderState *rs,const C3D_Mtx *view,const RenderExp *exp);
-/* The rear mirror's sky and opaque city, culled to its own camera. skyLens has the longer far plane. */
+void renderCityDrawOpaque(const RenderExp *exp,int cutoutRef,bool flushRanges);
+void renderCityDrawTransparent(RenderState *rs,const C3D_Mtx *view,const RenderExp *exp,bool flushRanges);
+/* Plan a rear view in CPU scratch before the main view, then draw that camera after its ticket.
+ * The rear pass draws sky and opaque city. skyLens has the longer far plane. */
+void renderCityPrepareMirror(const C3D_Mtx *view,const C3D_Mtx *lens,C3D_FVec eye);
 /* skyDepth: the Sky writes depth and the Horizon is tested against it (as in the main view), then depth is cleared for the city lens. */
-void renderCityDrawMirror(RenderState *rs,const C3D_Mtx *view,const C3D_Mtx *lens,const C3D_Mtx *skyLens,C3D_FVec eye,C3D_FVec at,bool skyDepth);
+void renderCityDrawMirror(RenderState *rs,const C3D_Mtx *view,const C3D_Mtx *lens,const C3D_Mtx *skyLens,bool skyDepth,bool flushRanges);
 
 bool renderCityReady(void);
 bool renderCityFogged(void);

@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include "diag.h"
 #include "effects_draw.h"
+#include "render_vram.h"
 #include "effects_lights.h"
 
 enum { SPRITES_PER_DRAW = 128 };
@@ -57,6 +58,12 @@ bool effectsLightsLoad(const char *circuitRoot, bool night)
                 (int)texture.ready, (int)barTexture.ready);
     if (!ok) effectsLightsUnload();
     return ok;
+}
+
+void effectsLightsPlaceVram(void)
+{
+    if (texture.ready) renderVramPlace(&texture.tex);
+    if (barTexture.ready) renderVramPlace(&barTexture.tex);
 }
 
 void effectsLightsUnload(void)

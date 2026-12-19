@@ -3,7 +3,7 @@
 /* Textures in video memory (queue P7): a loaded texture is moved there, in place, while there is room, and its pixels
  * stay in ordinary memory so that they can be written again after a suspend. The GPU reads them from its own memory
  * instead of the memory it shares with the CPU. The picture is the same.
- * Call renderVramPlace after every video memory allocation the race needs, and only outside a frame. */
+ * Only place textures outside a frame. Reserve room if more targets are due at race load. */
 #include <3ds.h>
 #include <citro3d.h>
 #include <stdbool.h>
@@ -12,6 +12,8 @@
  * (no room, already there, or no memory for the copy). Filters and wrap are kept; pointers to tex stay valid, and
  * C3D_TexDelete frees it as before. */
 bool renderVramPlace(C3D_Tex *tex);
+/* Minimum space to leave during the first pass. Zero restores the normal 64 KiB minimum. */
+void renderVramReserve(u32 bytes);
 /* One log line with what was moved. */
 void renderVramLog(void);
 /* After a suspend, outside a frame: writes every moved texture's pixels again. */

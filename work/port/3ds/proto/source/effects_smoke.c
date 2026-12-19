@@ -17,6 +17,28 @@ enum {
     WHEEL_SURFACE = 0x5c
 };
 
+/* Multiple additive sprites can expose even faint non-black compression noise
+ * at the edge as a bright rectangle. Fade the outside eighth of each side
+ * to black once in the decoded copy. The pack and particle geometry stay intact. */
+void smokeFeather565(uint16_t *pixels, unsigned width, unsigned height)
+{
+    if (!pixels || !width || !height || (width | height) & 7u) return;
+    static const unsigned spread[8] = {0, 1, 4, 5, 16, 17, 20, 21};
+    const unsigned band = (width < height ? width : height) / 8u;
+    for (unsigned y = 0; y < height; y++) {
+        const unsigned dy = y < height / 2 ? y : height - 1u - y;
+        for (unsigned x = 0; x < width; x++) {
+            const unsigned dx = x < width / 2 ? x : width - 1u - x;
+            const unsigned d = dx < dy ? dx : dy;
+            if (d >= band) continue;
+            const size_t i = (y / 8u * (width / 8u) + x / 8u) * 64u + spread[x & 7u] + 2u * spread[y & 7u];
+            const unsigned v = pixels[i];
+            const unsigned r = (v >> 11) * d / band, g = ((v >> 5) & 63u) * d / band, b = (v & 31u) * d / band;
+            pixels[i] = (uint16_t)((r << 11) | (g << 5) | b);
+        }
+    }
+}
+
 void smokeReset(Spray *spray, bool night)
 {
     memset(spray, 0, sizeof *spray);

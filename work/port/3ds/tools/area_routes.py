@@ -83,7 +83,7 @@ def main():
         if not selected or len(selected['world_points']) < 2:
             raise ValueError('selected route has no usable point loop')
         args.runtime_output.write_text('MSRRT1\n%d\n' % len(selected['world_points']) +
-            ''.join('%.1f %.1f\n' % (x, z) for x, _, z in selected['world_points']))
+            ''.join('%.1f %.1f\n' % (x, z) for x, _, z in selected['world_points']), encoding='utf-8', newline='\n')
     args.output.write_text(json.dumps({'schema': 'msr3ds.route-research/1',
         'coordinate_scope': 'X/Z signed pairs scaled by 0.5, zero Y; static reader evidence FUN_8c0199a6',
         'routes': routes}, indent=2) + '\n')

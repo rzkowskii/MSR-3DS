@@ -35,9 +35,15 @@ import prepare_frontend_pack as frontend
 import prepare_kudos
 import prepare_user_assets as assets
 import vpak
+import msr_native
+import circuit_maps
+import demo_grid
+import vms_icon
 
 ROOT = "STJAMES 27"
-STARTER = (ROOT, "PACIFIC 01", "PACIFIC 07", "ASAKUSA 11")
+# Keep the original Quick Race selection and the four routes available to a fresh profile.
+TIME_ATTACK_OPEN = ("STJAMES 09", "TRAFALGAR 10", "FISHERMANS 34", "SHINJUKU 16")
+STARTER = (ROOT, "PACIFIC 01", "PACIFIC 07", "ASAKUSA 11", *TIME_ATTACK_OPEN)
 REGIONS = {"uk": ROOT, "sf": "PACIFIC 01", "jp": "ASAKUSA 01"}
 CAR, PAINT = "ASTRA_SPORT", "Aruba Blue"
 
@@ -104,16 +110,34 @@ def starter_cars(garage, retail, pack):
     return selected
 
 
+def check_open_routes(records, circuits):
+    # A rows describe progression. K rows list the catalogue, including uninstalled routes.
+    opened = {row[2] for row in records if row[0] == "A" and row[3] == "1"}
+    if opened != set(TIME_ATTACK_OPEN):
+        raise ValueError("The opening Time Attack routes do not match this disc revision")
+    missing = opened.difference(circuits)
+    if missing:
+        raise ValueError("Missing opening Time Attack routes: " + ", ".join(sorted(missing)))
+
+
 def menus(files, pack, catalog, circuits, primary, garage):
     (slot, _), name, model = primary
     disc = frontend.fd.Disc(files)
     records = frontend.build_records(disc, root_circuit=ROOT, installed=circuits[1:], catalog=catalog,
                                      packed_car=name, packed_car_id=CAR, packed_paint_slot=str(slot),
                                      packed_render_model=model, packed_vehicle_label=pack_all.garage_label(primary))
+    check_open_routes(records, circuits)
     records.extend(garage)
     (pack / "frontend.msrfe").write_bytes(frontend.serialise(records))
     events = [(int(r[1]), int(r[3])) for r in records if r[0] == "E"]
     (pack / "car_groups.txt").write_bytes(car_groups_pack.build_text(disc, events))
+    with redirect_stdout(io.StringIO()):
+        vms_icon.install(pack, files)
+        demo_grid.install(pack, disc)
+        if len(circuits) == len(catalog):
+            circuit_maps.install(pack)
+            if not (pack / demo_grid.FILE_NAME).is_file():
+                raise ValueError("The Full garage is missing a demo grid")
 
 
 def write_files(base, files):
@@ -139,9 +163,9 @@ def car_detail(files, pack):
     disc = detail.Disc(files)
     folders = detail.car_folders(pack)
     quick = set(detail.runtime_plate_strings())
-    # The renderer uses its full vehicle mesh for cars without a layered
-    # opponent mesh. Only the cars fielded by the original event rosters
-    # need these additional files. This keeps VPAK under the 2 GiB limit.
+    # Quick Race also needs the standard paint and the weather-specific roof.
+    for folder, region in detail.quick_car_folders(pack):
+        folders.setdefault(folder, (region, set()))
     paths = sorted(folders)
     for index, rel in enumerate(paths, 1):
         region, plates = folders[rel]
@@ -164,7 +188,8 @@ def graphics(files, pack, scratch, circuits):
         for circuit in circuits:
             source = scratch / circuit.split()[0] / "effects"
             if source.is_dir():
-                shutil.copytree(source, scene_folder(pack, circuit) / "effects")
+                # Only the generated data belongs in the pack, without source file metadata.
+                shutil.copytree(source, scene_folder(pack, circuit) / "effects", copy_function=shutil.copyfile)
         for name in ("shadow_skid_pack", "effects_particles_pack"):
             tool(name, common, pack)
         tool("car_lamps_pack", pack, "--files", files)
@@ -177,7 +202,7 @@ def graphics(files, pack, scratch, circuits):
         tool("frontend_bg_pack", pack / "bg", "--disc", files)
     # Keep the native 3DS menus active in both modes. The alternate page
     # renderer uses a separate layout and can show broken glyphs.
-    (pack / "fe/hold.txt").write_text("Use the 3DS menus.\n", encoding="ascii")
+    (pack / "fe/hold.txt").write_text("Use the 3DS menus.\n", encoding="ascii", newline="\n")
     exe = (files / "MSR.BIN").read_bytes()
     (pack / "fe/credits.bin").write_bytes(credits_pack.pack_mscr(*credits_pack.extract_tables(exe)))
 
@@ -194,6 +219,8 @@ def finish(pack, circuits, scratch, jobs):
 
     def verify(path):
         with vpak.Vpak(path) as archive:
+            if not archive.grouped:
+                raise ValueError("The circuit archive must use the grouped VPAK3 format")
             errors = archive.verify() or archive.verify_against(pack)
             if errors:
                 raise ValueError(f"Archive verification failed. {errors[0]}")
@@ -203,7 +230,7 @@ def finish(pack, circuits, scratch, jobs):
     chunk = vpak.DEFAULT_CHUNK
     while True:
         try:
-            vpak.build(pack, chunk=chunk, jobs=jobs, check=verify)
+            vpak.build(pack, chunk=chunk, jobs=jobs, check=verify, grouped=True)
             break
         except vpak.ArchiveTooLarge:
             if chunk <= 2048:
@@ -250,7 +277,7 @@ def build(source, destination, mode="starter", jobs=2):
     destination = destination.parent.resolve(strict=True) / destination.name
     if destination.is_relative_to(source / "work"):
         raise ValueError("Choose an output folder outside the extracted data")
-    if not shutil.which("cc"):
+    if not msr_native.library() and not shutil.which("cc"):
         raise ValueError("A C compiler named cc is required to convert this disc")
     if mode not in ("starter", "full") or not 1 <= jobs <= 32:
         raise ValueError("Select starter or full, and 1 to 32 workers")

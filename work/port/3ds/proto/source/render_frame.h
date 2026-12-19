@@ -13,7 +13,7 @@
  * view and projection is therefore right-handed (last argument false); true draws the world mirrored. Culled passes
  * keep counter-clockwise faces (GPU_CULL_BACK_CCW), the source's CW cull. Checked by host/mirror_check.py.
  *
- * Wide mode (option, off by default): sdmc:/3ds/msr3ds/wide.txt starting with '1' makes the race target 800x240. The
+ * Wide mode is off by default. Settings can override sdmc:/3ds/msr3ds/wide.txt ('1' for 800x240) until exit. The
  * screen is the same size, so fields of view, culling, the mirror's place and the 400x240 overlay coordinates do not
  * change; only the horizontal sample count does (twice the pixels to fill and 750 KiB more video memory). The menus
  * stay 400x240. Checked by host/wide_check.py; not seen on a console. */
@@ -58,6 +58,7 @@ typedef struct {
 	bool vehicleView;        /* qa_vehicle_view.txt */
 	bool checkWheels;        /* render tests compare the wheel matrices */
 	bool dashboard;          /* the caller draws with citro2d in this frame */
+	unsigned nightLift;      /* 0 original, 1 or 2 for the LCD. Applied to RGB only. */
 	int cityCutoutRef;       /* the scene's punch-through reference, -1 for the default */
 	RenderExp exp;
 	RenderCars cars;
@@ -87,6 +88,8 @@ static inline bool renderFrameShowsCars(const RenderFrame *frame)
 }
 
 void renderFrameReset(void);
+bool renderFrameWantsWide(void);
+bool renderFrameWideSupported(void);
 /* C3D_Init and the top-screen target. */
 bool renderFrameOpenGpu(const char **error);
 bool renderFrameLoadShader(const char **error);
@@ -100,8 +103,12 @@ bool renderExpChangesScene(const RenderExpFile *f);
 /* Presentation of one race (render_pace.h). measuring: render tests, perf lab and captures run unlocked.
  * render_exp.txt overrides, and on the host MSR_HOST_PACE overrides both. */
 void renderFramePaceStart(bool measuring,const RenderExpFile *exp);
+/* Duration represented by this pad sample. Ignore long gaps as for the simulation clock. */
+unsigned renderFrameInputVblanks(void);
 /* Frames come faster than ticks: draw between them (render_interp.h). */
 bool renderFrameBlends(void);
+/* Only the dashboard can hold. Touch, a page transition or a resume forces a refresh. */
+bool renderFrameRefreshBottom(bool dirty);
 /* The time the 30 Hz tick clock advances for the frame about to be built. Under a lock this is the number of vblanks
  * the last frame lasted, two to a tick as in the original, so that clock jitter cannot give 0 and 2 ticks in turn.
  * Without a lock, or for dt = 0, it is dt. */
@@ -125,7 +132,10 @@ void renderFrameQaTile(int tile);
 void renderFrameInvalidate(void);
 /* This race's far plane; valid once the city is loaded. */
 float renderFrameFar(void);
-/* At the race load, after the targets and the dashboard exist, outside a frame. */
+/* Free linear memory before loading the other cars. This pass reserves space
+ * for the upcoming dashboard, map and effect textures. */
+void renderFramePrimeTextures(const RenderExpFile *exp);
+/* Finish the move after the targets and the dashboard exist, outside a frame. */
 void renderFramePlaceTextures(const RenderExpFile *exp);
 
 /* CPU work before the frame opens: camera matrix, car poses and lighting; the city's visibility and transparent order
@@ -133,8 +143,9 @@ void renderFramePlaceTextures(const RenderExpFile *exp);
 void renderFramePrepare(const RenderFrame *frame);
 /* nonBlocking: the frame is only worth drawing if the GPU is free now. False: no frame this time. */
 bool renderFrameBegin(const RenderFrame *frame,bool nonBlocking);
-/* GPU and CPU time of the last completed frame; false (and zeros) when there is none to report. */
-bool renderFrameLastTimes(unsigned frameNo,float *queueMs,float *cpuMs);
+/* Last completed GPU and SDK processing times, or false and zeros.
+ * commandMs is the same frame's recording time excluding waits, or -1 if unpaced or unavailable. */
+bool renderFrameLastTimes(unsigned frameNo,float *queueMs,float *cpuMs,float *commandMs);
 void renderFrameDraw(const RenderFrame *frame,RenderCarSubmit *submit);
 C3D_RenderTarget *renderFrameTarget(void);
 /* Flushes citro2d's batch and restores the state the 3D passes expect. */

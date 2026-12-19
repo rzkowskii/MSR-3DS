@@ -207,9 +207,19 @@ void evsStartCircuit(EventSession *e, const EventSetup *setup, EventConfig *conf
         config->countdownMs=(uint32_t)(e->rules.s.startOffset[0]*1000.0f);
 }
 
+void evsQuickGrid(EventSession *e, EventConfig *config, float playerDelay, float opponentDelay)
+{
+    memset(e,0,sizeof *e);
+    e->quickGrid=true;
+    e->raceIndex=-1;
+    e->rules.s.startOffset[0]=playerDelay;
+    for (int i=1;i<EVS_CARS;i++) e->rules.s.startOffset[i]=opponentDelay;
+    config->countdownMs=(uint32_t)(playerDelay*1000.0f);
+}
+
 bool evsCarReleased(const EventSession *e, const RaceEvent *event, int slot)
 {
-    if (!e->active || slot<0 || slot>=EVS_CARS) return false;
+    if ((!e->active && !e->quickGrid) || slot<0 || slot>=EVS_CARS) return false;
     RaceStart next=event->start;
     if (!raceStartTimer(&next,event->config.refresh/(float)event->config.blanks,false)) return false;
     raceStartPresentation(&next);

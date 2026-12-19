@@ -4,14 +4,20 @@ from functools import lru_cache
 from pathlib import Path
 import subprocess
 import tempfile
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import msr_native
 
 
 @lru_cache(maxsize=1)
 def library():
     with tempfile.TemporaryDirectory(prefix="pixels-") as temp:
-        path = Path(temp) / "tiles.so"
-        subprocess.run(["cc", "-std=c11", "-O3", "-ffp-contract=off", "-shared", "-fPIC",
-                        str(Path(__file__).with_suffix(".c")), "-o", str(path)], check=True, timeout=120)
+        path = msr_native.library()
+        if path is None:
+            path = Path(temp) / "tiles.so"
+            subprocess.run(["cc", "-std=c11", "-O3", "-ffp-contract=off", "-shared", "-fPIC",
+                            str(Path(__file__).with_suffix(".c")), "-o", str(path)], check=True, timeout=120)
         lib = C.CDLL(str(path))
         lib.unpack_area.argtypes = [C.c_void_p, C.c_char_p, C.c_size_t] + [C.c_uint] * 5
         lib.pack_pica.argtypes = [C.c_void_p, C.c_char_p] + [C.c_uint] * 4

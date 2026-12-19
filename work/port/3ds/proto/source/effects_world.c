@@ -327,6 +327,16 @@ void effectsWorldDrawMirror(const C3D_Mtx *view, int modelViewLoc, int uvScaleLo
     drawLying(view, modelViewLoc, uvScaleLoc, eye, eyeLift, ground, player, opponents, NULL, true, fogLevel, true);
 }
 
+void effectsWorldPlaceVram(void)
+{
+    /* A handful of small textures cover much of the screen at launch.
+     * Use the same limits, linear fallback and wake restore as the city. */
+    if (flares) effectsFlarePlaceVram();
+    if (particles) effectsParticlesPlaceVram();
+    if (shadows) effectsShadowSkidPlaceVram(lightsAtNight);
+    if (lights) effectsLightsPlaceVram();
+}
+
 void effectsWorldUnload(void)
 {
     if (effectsDrawViews() > 1) {

@@ -42,6 +42,7 @@ typedef struct {
 
 typedef struct {
     bool active;
+    bool quickGrid;           /* unscored Quick Race, per-car release delays only */
     RulesSession rules;
     int32_t raceIndex;
     int32_t request;          /* handicap s / finishing place / points / speed, per mode */
@@ -126,6 +127,8 @@ void evsBegin(EventSession *session, const EventSetup *setup, int32_t request,
 /* Grid of a circuit (also on a restart): record flags, start release delays and,
  * for ONE ON ONE / STREET RACE, the player's countdown in config->countdownMs. */
 void evsStartCircuit(EventSession *session, const EventSetup *setup, EventConfig *config);
+/* Quick Race has neither a chapter nor a result record. Use the grid plan's clamped delays. */
+void evsQuickGrid(EventSession *session, EventConfig *config, float playerDelay, float opponentDelay);
 /* 0x8c03cd06 with the car's own delay D+0x2c, one frame ahead like the player's
  * own release in eventStepGates: false while the car is held. */
 bool evsCarReleased(const EventSession *session, const RaceEvent *event, int slot);

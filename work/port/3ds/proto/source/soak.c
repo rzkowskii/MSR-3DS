@@ -116,7 +116,6 @@ static void formatCounts(char out[160], const int64_t c[C_COUNT])
 static unsigned uptimeSeconds(void) { return (unsigned)((osGetTime() - run.startMs) / 1000u); }
 static unsigned long linearKiB(void) { return (unsigned long)(linearSpaceFree() / 1024); }
 static long heapUsedKiB(void) { return (long)(mallinfo().uordblks / 1024); }
-static unsigned long appFreeKiB(void) { return (unsigned long)(osGetMemRegionFree(MEMREGION_APPLICATION) / 1024); }
 
 void soakRunStart(void)
 {
@@ -130,7 +129,9 @@ void soakRunStart(void)
     char counts[160];
     markHighWater(c);
     formatCounts(counts, c);
-    diagLog("SOAK start linear_kib=%lu heap_used_kib=%ld app_free_kib=%lu detail=%d %s", linearKiB(), heapUsedKiB(), appFreeKiB(),
+    char appFree[DIAG_MEMORY_TEXT];
+    diagAppFree(appFree,false);
+    diagLog("SOAK start linear_kib=%lu heap_used_kib=%ld app_free_kib=%s detail=%d %s", linearKiB(), heapUsedKiB(), appFree,
             run.detail, counts);
 }
 
@@ -148,8 +149,10 @@ void soakRunApt(int type)
         uint64_t ms = osGetTime() - run.awayFromMs;
         run.awayMs += ms; run.awayFromMs = 0; away = (unsigned)(ms / 1000u);
     }
-    diagLog("SOAK event=%s n=%" PRIu32 " uptime_s=%u away_s=%u races=%" PRIu32 " linear_kib=%lu heap_used_kib=%ld app_free_kib=%lu",
-            names[i], run.events[i], uptimeSeconds(), away, run.races, linearKiB(), heapUsedKiB(), appFreeKiB());
+    char appFree[DIAG_MEMORY_TEXT];
+    diagAppFree(appFree,false);
+    diagLog("SOAK event=%s n=%" PRIu32 " uptime_s=%u away_s=%u races=%" PRIu32 " linear_kib=%lu heap_used_kib=%ld app_free_kib=%s",
+            names[i], run.events[i], uptimeSeconds(), away, run.races, linearKiB(), heapUsedKiB(), appFree);
     int64_t c[C_COUNT];
     markHighWater(c);
     if (run.detail) {
@@ -201,9 +204,11 @@ void soakRunRaceEnd(int sessionEnd)
     char counts[160], leak[96];
     formatCounts(counts, c);
     const char *result = raceVerdict(leak);
-    diagLog("SOAK end race=%" PRIu32 " result=%d uptime_s=%u frames=%" PRIu32 " far_m=%.1f path_m=%.1f linear_kib=%lu heap_used_kib=%ld app_free_kib=%lu %s leak=%s verdict=%s",
+    char appFree[DIAG_MEMORY_TEXT];
+    diagAppFree(appFree,false);
+    diagLog("SOAK end race=%" PRIu32 " result=%d uptime_s=%u frames=%" PRIu32 " far_m=%.1f path_m=%.1f linear_kib=%lu heap_used_kib=%ld app_free_kib=%s %s leak=%s verdict=%s",
             run.races, sessionEnd, uptimeSeconds(), run.raceFrames, (double)run.farM, (double)run.pathM,
-            linearKiB(), heapUsedKiB(), appFreeKiB(), counts, leak, result);
+            linearKiB(), heapUsedKiB(), appFree, counts, leak, result);
     diagFlush();
     soakReset(&run.raceLinear); soakReset(&run.raceHeap);
     run.raceFrames = 0; run.pathM = run.farM = 0.0f;

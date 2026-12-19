@@ -37,7 +37,7 @@ enum {
     CTL_KEY_CSTICK_RIGHT = 1u<<24, CTL_KEY_CSTICK_LEFT = 1u<<25, CTL_KEY_CSTICK_UP = 1u<<26, CTL_KEY_CSTICK_DOWN = 1u<<27
 };
 
-#define CTL_SELECT_HOLD_FRAMES 60   /* 1 s at the 60 Hz loop */
+#define CTL_SELECT_HOLD_FRAMES 60   /* 1 s of display refreshes */
 #define CTL_CSTICK_FULL 146         /* raw C-stick magnitude treated as full deflection (port guess, like the circle pad) */
 #define CTL_CSTICK_DEAD 15
 #define CTL_PEDAL_RAMP_FRAMES 6     /* about 0.1 s at 60 Hz to full trigger travel; release is twice as fast */
@@ -88,11 +88,12 @@ typedef struct {
     int deadZone, fullScale;  /* circle pad, raw units (lane 3.6 defaults 12 / 150) */
     bool manual;              /* false: automatic gearbox (default) */
     uint8_t layout;           /* 0 = 3DS, 1..6 = Dreamcast-based presets (CTL_LAYOUT_DEFAULT). */
-    int rampFrames;           /* digital pedal -> simulated trigger pull: loop frames to full travel (0 = instant). Port tuning, not an original constant */
+    int rampFrames;           /* digital pedal -> simulated trigger pull: display refreshes to full travel (0 = instant). Port tuning, not an original constant */
+    unsigned sampleVblanks;   /* one per display refresh, two for an input sample at 30 fps */
 } ControlsConfig;
 
 typedef struct {
-    unsigned selectFrames;    /* SELECT held count */
+    unsigned selectFrames;    /* SELECT held, in display refreshes */
     bool selectLong;          /* the current hold already fired the long action */
     uint8_t cameraStickLatch; /* Classic 4..6: stick directions already used (1 down, 2 up) */
     float accelTrig, brakeTrig; /* simulated trigger travel 0..1 (see ControlsConfig.rampFrames) */

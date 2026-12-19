@@ -1,152 +1,197 @@
 <p align="center">
-  <img src="media/msr.png" width="132" alt="MSR skyline badge">
+  <img src="media/msr.png" width="116" alt="MSR skyline badge">
 </p>
 
 <h1 align="center">Metropolis Street Racer · 3DS</h1>
 
 <p align="center">
-  <strong>London. San Francisco. Tokyo. In your pocket.</strong><br>
-  A native racing engine for the New Nintendo 3DS family, built in C for the PICA200.
+  <strong>San Francisco, London and Tokyo on two screens</strong><br>
+  An unofficial native single-player port for the Nintendo 3DS and 2DS families.
 </p>
 
 <p align="center">
-  <a href="https://github.com/rzkowskii/MSR-3DS/archive/refs/heads/dev.zip"><strong>Download the dev builder</strong></a> ·
-  <a href="#build-your-copy">Get on the grid</a> ·
-  <a href="https://raw.githubusercontent.com/rzkowskii/MSR-3DS/main/media/quick-race.mp4">Watch all three cities</a> ·
-  <a href="#under-the-bonnet">Explore the engine</a>
+  <a href="https://github.com/rzkowskii/MSR-3DS/archive/refs/heads/main.zip"><strong>Download the builder</strong></a> ·
+  <a href="#build-your-copy">Make a .3ds</a> ·
+  <a href="#play-on-a-handheld">Use an SD card</a> ·
+  <a href="https://raw.githubusercontent.com/rzkowskii/MSR-3DS/main/media/quick-race.mp4">Watch the video</a>
 </p>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/rzkowskii/MSR-3DS/main/media/quick-race.mp4"><img src="media/quick-race.gif" width="800" alt="A Barchetta racing through Shinjuku by day on the 3DS top screen"></a><br>
-  <em>Quick Race · Shinjuku · Midday · Three rivals</em>
+  <a href="https://raw.githubusercontent.com/rzkowskii/MSR-3DS/main/media/quick-race.mp4"><img src="media/quick-race.gif" width="800" alt="Six cars pulling away from the start of a Quick Race"></a>
 </p>
 
-Bring the Astra over the crest on Buchanan North and watch the street drop away beneath you. The 3DS is drawing the city, running the vehicle simulation, placing the other cars and keeping score. The Dreamcast disc supplies the world. The handheld runs the race.
+**Bring your own Dreamcast USA Rev A disc dump.** Double-click the builder, drop in the ISO and choose a single `.3ds` for Azahar, a Homebrew Launcher folder for a handheld, or both. The ZIP includes the native engine and converters. All game data comes from your local copy.
 
-**MSR-3DS** is a playable, unofficial homebrew port of Bizarre Creations’ *Metropolis Street Racer*. The full builder reads **253 circuit entries across nine districts** from your copy of the game. Try the four-circuit Starter build first, or go straight for the full catalogue.
+The Full build offers **253 circuits across nine districts**. The Starter build gives you **eight routes**, including the steep run through Pacific Heights and the four Time Attack courses open on a new profile. Both let you race by day or night. The port is still in development. See [test status and limitations](#test-status) before choosing a build.
+
+## Build your copy
+
+1. [Download the ZIP](https://github.com/rzkowskii/MSR-3DS/archive/refs/heads/main.zip) and **extract the entire folder**. Keep `bin`, `builder`, `media` and `work` together.
+2. Double-click the launcher for your computer. You won’t need a compiler, development kit or WSL.
+3. If you don’t already have 64-bit [Python 3.11+](https://www.python.org/downloads/), the launcher offers to download a [portable copy](https://github.com/astral-sh/python-build-standalone/releases/tag/20261215) of up to 31 MiB. It checks the download and keeps it in your user cache. It leaves system Python alone. When the builder opens in your default browser, leave that tab and the launcher open.
+
+| Computer | Double-click | Fallback with Python installed |
+| --- | --- | --- |
+| macOS 11+ on Apple silicon or Intel | **Build MSR.command** | In the extracted folder, run `python3 -I -B build.py --gui` |
+| Windows 10/11 x64 | **Build MSR.cmd** | In the extracted folder, run `py -3 -I -B build.py --gui` |
+| Linux x64 with glibc | **Build MSR.desktop** | Choose **Allow Launching** if required, or run `sh "Build MSR.sh"` |
+
+<p align="center">
+  <img src="media/builder.png" width="880" alt="Disc Builder with a local ISO selected, Full content, .3ds output and the destination folder">
+</p>
+
+4. Drop your **ISO** into the window or choose **browse files**. For a GDI or CUE set, select the **Track 3 BIN** beside the listing. You can also drop the tracks together if exactly one file is named like `Track03.bin` or `Game (Track 3).bin`. The reader accepts the high-density data track as a cooked 2048-byte ISO or raw 2352-byte Mode 1 BIN. A physical GD-ROM needs to be dumped first.
+5. Choose **Full** or **Starter**, select **.3ds**, **.3dsx** or **Both** and use **Change** if you want a different destination. Build on your computer with room for temporary files.
+6. Click **Build .3ds**, **Build SD folder** or **Build both**. Wait for **Ready to play** and click **Open folder**. The first build goes into `Games/MSR-3DS` in your home folder by default. Subsequent builds use a numbered folder to protect your existing files.
+
+| Content | Circuits | Garage variants | Free space for an image or both | Free space for SD output only |
+| --- | ---: | ---: | ---: | ---: |
+| **Starter** | 8 | 89 | 10 GiB | 7 GiB |
+| **Full** | 253 | 642 | 45 GiB | 42 GiB |
+
+Each garage variant combines a car, roof and paint colour. Starter includes Pacific 01 and 07, St James 09 and 27, Asakusa 11, Trafalgar 10, Fishermans 34 and Shinjuku 16. In **Quick Race**, **ON SD** means you can drive that route, including when playing a standalone `.3ds`. If you see **NO PACK** in Starter, choose an installed course or build Full.
+
+The free-space estimates allow for a temporary copy of the dropped image. The builder adjusts them to your actual file size. The final cartridge image is about **908 MiB** for Starter or **2.47 GiB** for Full.
+
+<p align="center">
+  <img src="media/converting.png" width="48%" alt="The builder converting the disc with a live count">
+  <img src="media/ready.png" width="48%" alt="Full build with both the .3ds and SD output ready in the same folder">
+</p>
+
+**Privacy and offline use** · The browser talks to a temporary server on your computer. The converter checks all 777 game files. The first image build downloads a small [makerom ZIP from Project_CTR](https://github.com/3DSGuy/Project_CTR/releases/tag/makerom-v0.19.0) and verifies its SHA-256. On macOS 11–14 and Linux systems with glibc below 2.38, the builder selects [makerom 0.18.3](https://github.com/3DSGuy/Project_CTR/releases/tag/makerom-v0.18.3) for compatibility. The ZIP is cached and checked again on subsequent runs. No disc data, settings or saves are uploaded. With Python available, SD output works offline. Choose **Quit** when you finish to close the local server.
+
+### Play in Azahar
+
+Open **MSR-3DS.3ds** in Azahar. The program and all converted data are inside that one file. If your file picker only shows `.cci`, rename the file to `MSR-3DS.cci`. Saves and settings live on the emulator’s SD card, so keep that directory if you replace the image.
+
+### Play on a handheld
+
+Use a homebrew-enabled 3DS or 2DS and select **.3dsx** or **Both**. Reserve at least 2 GiB on the card for Starter or 4 GiB for Full.
+
+1. Power off the console. Back up any existing `/3ds/msr3ds/` folder, including `save/`. Keep the backup on your computer.
+2. Open **MSR-3DS → 3ds** in your output folder. Copy the **whole `msr3ds` folder** to `/3ds/` at the root of the card. Start with a fresh folder so old packs and new assets stay separate.
+3. Inside `/3ds/msr3ds/`, check that `msr3ds.3dsx`, `msr3ds.smdh`, `msr.vpak`, `manifest.txt`, `audio/`, `radio/` and the other converted files are together.
+4. When updating a matching install, you can copy **only the backed-up `save/` directory** into the fresh `msr3ds` folder before first launch. Keep the original backup. A different car or circuit catalogue can prevent a save from loading. Keep Starter and Full saves separate.
+5. Eject the card safely and reinsert it. Open **Homebrew Launcher → Metropolis Street Racer 3DS**.
+
+<details>
+<summary>Disc checks, offline builds, Linux ARM64 and troubleshooting</summary>
+
+- **Disc rejected** · Check for *Metropolis Street Racer (USA, Rev A)*. Select Track 3. A low-density track, CHD, CDI, compressed archive, different pressing or modified game will fail. The command line also accepts a GDI or CUE descriptor next to its tracks.
+- **Download unavailable** · For a manual setup, install 64-bit Python 3.11+ first. Choose the SD output, or supply the official ZIP for your OS using `--makerom`. Keep the ZIP intact so its checksum can be verified.
+- **Folder picker unavailable on Linux** · Use the default folder, supply `--output`, or install Zenity, KDialog or Python Tk.
+- **Linux ARM64** · The ARM64 converter supports SD output. For a cartridge image, supply a compatible local makerom executable with `--makerom`.
+- **Conversion stopped** · Expand **Build details**. Check free space on the destination drive. On a low-memory computer, try Starter or run the command line with `--jobs 1`. Cancel discards only the temporary build.
+
+Run these examples in the extracted folder, substituting your paths. On Windows, use `py -3` in place of `python3`. The command line expects a new destination and defaults to Starter and SD output.
+
+```sh
+python3 -I -B build.py "disc.gdi" --check
+python3 -I -B build.py "Track 03.iso" --mode starter --format 3ds --fetch-makerom --output "First race"
+python3 -I -B build.py "disc.gdi" --mode full --format both --makerom "path/to/official.zip" --jobs 4 --output "Full game"
+```
+
+</details>
 
 ## Race day
 
 <p align="center">
-  <img src="media/pacific-heights.png" width="32%" alt="An Astra Sport climbing through Pacific Heights">
-  <img src="media/westminster.png" width="32%" alt="An MX-5 crossing Lambeth Bridge in London">
-  <img src="media/shinjuku.png" width="32%" alt="A yellow Barchetta following three opponents through Shinjuku">
+  <img src="media/pacific-heights.png" width="32%" alt="Climbing through Pacific Heights in San Francisco">
+  <img src="media/westminster.png" width="32%" alt="Westminster and the clock tower in London">
+  <img src="media/shinjuku.png" width="32%" alt="Racing in the Shinjuku district of Tokyo">
 </p>
 
-**[Three cities in 23.5 seconds](https://raw.githubusercontent.com/rzkowskii/MSR-3DS/main/media/quick-race.mp4)** · **[Watch the 24-second San Francisco run](https://raw.githubusercontent.com/rzkowskii/MSR-3DS/main/media/pacific.mp4)**
+**[Watch the new Quick Race video](https://raw.githubusercontent.com/rzkowskii/MSR-3DS/main/media/quick-race.mp4)** · [Earlier San Francisco run](https://raw.githubusercontent.com/rzkowskii/MSR-3DS/main/media/pacific.mp4)
 
-The first MP4 cuts between Buchanan North, Lambeth Bridge East and Eki Nishi-Guchi Kita. The second stays with the Astra in San Francisco. Both are silent top-screen recordings from Azahar at twice the native pixel size. The 1215r3 hardware build ran normal Quick Races with the built-in test driver steering, clear midday weather and three opponents. The public build adds the new launcher icon and loads radio tables from your local disc conversion.
+The 30-second clip uses silent top-screen captures from the standalone image in Azahar. The built-in test driver handled the car. The video shows the three cities, rivals and lighting. Use on-device logs to measure frame timing.
 
-## Build your copy
+Press **START**, open **Single Player**, choose a profile and pick a car in **Your Garage**. For a first drive in San Francisco, open **Quick Race → PACIFIC → Buchanan North (01)**. Try a three-lap race at midday with five opponents, then run the same course after midnight in the rain.
 
-You need a homebrew-enabled **New 3DS, New 3DS XL or New 2DS XL**, an SD card reader, and a dump of **Metropolis Street Racer, Dreamcast USA Rev A**. The reference handheld is a New 2DS XL.
+<p align="center">
+  <img src="media/race-setup.png" width="45%" alt="Setting the route, time and field on the touch screen">
+  <img src="media/dashboard.png" width="45%" alt="The race on the top screen and the live map on the touch screen">
+</p>
 
-The download includes the native `.3dsx` engine and a local conversion tool. You supply the disc. No files are sent to a server. You do not need a 3DS development kit to play.
+For a timed drive on a new profile, choose **Time Attack → STJAMES → Great George Street East (09)**. Drive as many laps as you like. Press **START**, choose **Quit race** and confirm to finish and review your best lap.
 
-### 1. Prepare the disc and computer
+For face-button driving, open **Options → Settings**, highlight **Controls** and press left until it reads **3DS**. Choose **Apply and save**. The same page has sound, volume, camera and mirror controls.
 
-- **GDI or CUE** · Keep the descriptor and its tracks together. Select the descriptor or the separate high-density Track 3 data file.
-- **BIN or ISO** · Select Track 3 as a raw 2352-byte Mode 1 image or a cooked 2048-byte ISO. A renamed archive, a low-density track, a different pressing or a modified game will fail validation.
-- **Physical GD-ROM** · Start with a dump of your disc made using compatible hardware. The builder takes a local file and cannot read a physical disc directly.
-- **Computer** · Use Python 3.11+ and a C11 compiler available as `cc`. On macOS, install Python and the Xcode Command Line Tools. On Linux, install Python and your distribution’s C build tools. The Linux file picker uses Tk. The command line works without Tk.
-- **Windows** · Use the Linux commands in WSL with Python and a C compiler installed there. Extract the project and build on the Linux filesystem. A disc on the C drive can be selected via `/mnt/c/…`.
+| Action | Classic 1 (default) | 3DS layout |
+| --- | --- | --- |
+| Steer | Circle Pad | Circle Pad or D-pad |
+| Accelerate / brake | R / L | A / B |
+| Handbrake | A | Y |
+| Change camera | D-pad right | X |
+| Reverse in automatic | X | L |
+| Gear up / down in manual | B / X | R / L |
+| Pause / see current controls | START | START |
 
-[Download the dev ZIP](https://github.com/rzkowskii/MSR-3DS/archive/refs/heads/dev.zip) and extract it. Choose an empty destination on your computer. Allow room for the temporary conversion files.
+On New models you can also use **ZR / ZL** for the pedals and the **C Stick** to look around.
 
-| Build | What you get | Suggested free workspace |
-| --- | --- | ---: |
-| **Starter** | Pacific 01 and 07, St James 27 and Asakusa 11, with 69 garage variants | 5 GB |
-| **Full** | All 253 circuit entries and 642 garage variants | 40 GB |
+## What changed on 19 December 2026
 
-Both modes include day and night scenery. A garage variant is a car, roof and paint combination. The Starter pack takes about 710 MB on disk. Allow at least 1 GB free on the SD card for Starter or 4 GB for Full.
+<p align="center">
+  <img src="media/handheld.png" width="45%" alt="3DS setup with top-screen, night, steering and pedal settings">
+  <img src="media/rain.png" width="45%" alt="A wet midnight start in San Francisco with brake lamps and shadows">
+</p>
 
-### 2. Pick a file and build
+- **Handheld settings** · In **Options → Settings**, press **Y** for **3DS setup**. Pick **400 Fast** or **800 Sharp** where available, choose the Circle Pad dead zone and adjust pedal response. Move the pad to try the live steering bar. **START** applies changes for this session. **Y** saves them to the SD card. **X** previews the defaults and **B** cancels. The two settings slots are separate from career saves.
+- **Night driving** · Keep **Original** lighting or choose **+** or **++** to brighten dark roads. Use the night button on the race dashboard to compare levels. Road shadows and tyre marks now darken only covered pixels, and tyre smoke fades at the edges. This targets the white rectangle reported beneath the car.
+- **Race performance** · The renderer reuses unchanged city geometry, starts rear-view visibility work earlier, sends fewer changed indices to the GPU and batches car parts and track effects. The touch screen updates less often than the race display. Original models target 30 fps. New models switch between 30 and 60 fps as the workload changes.
+- **More to drive** · Full builds add detailed Quick Race rivals and two offline modes under **Internet**. Choose **Speed Challenge** to borrow a car and set a best lap without affecting career mileage or Kudos. Once you own a car, **Create Time Trial** saves a challenge for **Time Trials**. Both builds support open-ended Time Attack sessions by day and night.
+- **Local diagnostics** · Recording starts automatically. The **Mark** button saves a short report without leaving the race.
 
-**macOS** · Open `Build MSR.command`. Choose your image, pick **Starter** or **Full**, then choose the destination. If Finder blocks the launcher, open Terminal in the extracted project folder and run `python3 build.py`.
+### Record a problem on a handheld
 
-**Linux** · Run `python3 build.py` to open the file picker. On either platform you can also type `python3 build.py ` in a terminal, drag your image into the window to insert its path, and press Return.
+<p align="center">
+  <img src="media/recording.png" width="460" alt="Live panel on the touch screen with green SD REC, input bars and a Mark button"><br>
+  <em>Azahar touch screen. The displayed rate is from the emulator.</em>
+</p>
 
-<details>
-<summary>Command line and disc verification</summary>
+1. During a race, tap **Live** on the timing panel. Green **SD REC** confirms the recorder is running. The bars show the most recent frame intervals.
+2. Tap **Mark** when you see a lighting problem or feel a slowdown. You can also tap **… → REPORT → DASH**. The report records recent driving conditions, frame times, GPU timing and memory use.
+3. Save your progress and quit to the title screen. Press **SELECT** there to exit. Wait until you are back in Homebrew Launcher, then power off before removing the card.
+4. Copy `msr.log`, `msr.previous.log` if present and `msr-report-*.txt` from `/3ds/msr3ds/` to your computer. Five report slots are reused, so copy the reports before another session. If the game froze or crashed, look for `msr-stall.txt` or `msr-crash.txt` as well. Keep logs and saves private.
 
-From the extracted project directory, substitute your image path. Quote paths containing spaces.
+### Read a playtest on your computer
+
+From the extracted builder folder, run the [offline log reader](tools/playtest_log.py) on a **local copy** of the logs. Use `py -3` in place of `python3` on Windows.
 
 ```sh
-python3 -I -B build.py "/path/to/disc.gdi" --check
-python3 -I -B build.py "/path/to/track 03.iso" --output "$HOME/Games" --mode starter
-python3 -I -B build.py "/path/to/disc.gdi" --output "$HOME/Games/Full" --mode full --jobs 4
+python3 -I -B tools/playtest_log.py "path/to/copied/logs"
 ```
 
-`--check` extracts and checks all 777 files in temporary storage. It skips conversion. Builds verify them automatically. Two conversion workers are used by default. Use `--jobs 1` if memory is tight.
+You can also pass an individual `msr.log` file or add `--json`. Look for your **Mark**, the camera in use and the longest gap between frames. The reader estimates FPS from display intervals while driving. It flags incomplete sessions and separates time spent submitting commands from GPU work. Keep the output private.
 
-</details>
+### Test status
 
-Leave the window open until you see **Ready**. The tool checks the archive before publishing the finished folder and refuses to overwrite an existing `MSR-3DS` directory.
-
-### 3. Copy to the SD card
-
-1. Power the console off. Put its SD card into your computer and back up any existing `/3ds/msr3ds/` folder, including `save/`.
-2. Open **MSR-3DS → 3ds** in your chosen output folder. Copy the **whole `msr3ds` folder** into `/3ds/` at the root of the card. Keep the other homebrew apps there. Use a fresh folder for this build.
-3. Check the layout below. The executable, icon and data must be alongside each other.
-4. Eject the card safely, reinsert it and open **Homebrew Launcher → Metropolis Street Racer 3DS**.
-
-```text
-SD/
-└── 3ds/
-    └── msr3ds/
-        ├── msr3ds.3dsx
-        ├── msr3ds.smdh
-        ├── manifest.txt
-        ├── msr.vpak
-        ├── audio/
-        ├── radio/
-        └── … keep everything else here too
-```
-
-The `.3dsx` is the Homebrew Launcher application. It needs its local files beside it. No CIA installation or cartridge image is required.
-
-### 4. Recreate the San Francisco run
-
-Press **START**, open **Single Player**, choose a profile and select a car in **Your Garage**. Open **Quick Race** and choose **San Francisco → Pacific → Buchanan North (01)**. Set **Midday**, **Clear**, **3 laps** and **3 opponents**. Choose **Start Race**.
-
-Follow the pack on the lower screen, check the standings or tap to change cameras. The shots below show the San Francisco setup and a race in Tokyo.
-<p align="center">
-  <img src="media/race-setup.png" width="48%" alt="Quick Race setup showing Midday and Clear">
-  <img src="media/dashboard.png" width="48%" alt="The two screens during a race in Shinjuku with a live course map and standings">
-</p>
-
-| Control | Default action |
+| Tested | Result |
 | --- | --- |
-| Circle Pad | Steer |
-| ZR or A | Accelerate |
-| ZL or B | Brake |
-| X / Y | Change camera / handbrake |
-| C Stick | Look around |
-| START | Pause and see the active layout |
+| Builder | All 62 tests passed on Apple silicon with Python 3.11, 3.13 and 3.15, and on Linux x64 with Python 3.13. Windows x64 under Wine passed 58 tests and skipped four that require POSIX tools or symbolic links |
+| Double-click launchers | The macOS `.command`, Windows `.cmd` under Wine and Linux `.desktop` via GIO opened the local builder from paths with spaces |
+| Starter conversion | The macOS drag-and-drop build from a multi-track BIN set matched the ISO builds on Linux x64 and Windows x64 under Wine. All 637 asset checksums agreed across the three builds with the same time zone |
+| Full conversion | 253 circuits, 642 garage variants and 628 event grids. All 639 asset checksums matched between the drag-and-drop and command-line builds on macOS. All 641 embedded files passed readback with both supported versions of makerom |
+| [Time Attack](BUILDING.md#check-time-attack) | Day and night event data passed on all 253 Full and eight Starter routes. On both host profiles, a three-lap daytime run on St James 09 saved its best lap and mileage. Both values carried over into a night run after a restart |
+| Standalone `.3ds` in Azahar | Full ran six-car Quick Races in all three cities and restored settings after restart. Starter completed a three-lap Time Attack on a fresh profile, saved the best lap and exited cleanly |
+| SD folder in Azahar | Six-car midnight race in heavy rain on both hardware profiles. The original-model profile used two display refreshes per frame. Both report buttons wrote to the virtual SD card |
+| Host driving tests | Six-car starts passed on all 253 Full routes at night in heavy rain and all eight Starter routes by day. Both original and New profiles stayed within the modelled memory limits |
+| Renderer comparison | A host test across all 253 circuits by day and night measured 59.8% fewer bytes submitted for cache flushing in the main and rear-view city index buffers. Drawn geometry matched. |
 
-If the game is quiet, check the in-game **Sound** setting. If it cannot find a circuit, check the folder layout and whether the circuit is included in your build.
+An earlier build was play-tested on a New 2DS XL. **Sustained 60 fps on New hardware, 30 fps on original hardware and the shadow fix on a physical console still need confirmation.** The public build uses the port’s menus. Multiplayer is unavailable. Matching the remaining single-player events and original menus is ongoing.
 
 ## Under the bonnet
 
-The project uses a **clean-room engine approach**. Its C implementation runs directly on the 3DS. Development included studying the retail executable through disassembly, decompilation and behavioural tests. The term describes rebuilding the engine without the original development source. It does not imply that the implementation team was isolated from reverse engineering.
+MSR-3DS runs a native C implementation on the 3DS CPU and PICA200 GPU. The project uses “clean-room” to describe rebuilding the engine without the original development source. Research included disassembly, decompilation and behavioural tests of the retail executable. The same project handled research and implementation.
 
-- **The city fits the handheld.** The [renderer](work/port/3ds/proto/source/render_city.c) uses spatial cells and visibility data to decide what to draw. On New 3DS a [worker thread](work/port/3ds/proto/source/render_worker.h) can prepare draws while the main thread handles the GPU.
-- **The feel lives in the simulation.** Follow a frame through the [race update](work/port/3ds/proto/source/race_tick.c), [vehicle simulation](work/port/3ds/proto/source/vehicle_sim.c) and [Kudos style scoring](work/port/3ds/proto/source/kudos_style.c).
-- **Cities share storage.** The [VPAK writer](work/port/3ds/tools/vpak.py) stores repeated chunks once. The [3DS reader](work/port/3ds/proto/source/vfs.h) groups consecutive SD reads and keeps a 16 KiB index lookup table in memory.
-- **The radio comes from your disc.** The [sound converter](builder/sound.py) builds seven engine banks, city emitters and nine radio station layouts. A small [SH-4 interpreter](builder/audio/sh4_mini.py) evaluates selected routines on the computer during conversion. The console plays the result through the [native mixer](work/port/3ds/proto/source/audio_player.c).
+- The [city renderer](work/port/3ds/proto/source/render_city.c) uses visibility cells. A [worker thread](work/port/3ds/proto/source/render_worker.h) can prepare draws on New hardware.
+- Follow a frame through the [race update](work/port/3ds/proto/source/race_tick.c), [vehicle simulation](work/port/3ds/proto/source/vehicle_sim.c) and [Kudos scoring](work/port/3ds/proto/source/kudos_style.c).
+- The [archive writer](work/port/3ds/tools/vpak.py) stores repeated data once. The [file reader](work/port/3ds/proto/source/vfs.c) reads the pack from SD or the cartridge’s embedded filesystem.
+- The [sound converter](builder/sound.py) prepares engine banks, city sounds and radio programming from the disc. A small [SH-4 interpreter](builder/audio/sh4_mini.py) runs selected routines during conversion on the computer. The 3DS uses a [native mixer](work/port/3ds/proto/source/audio_player.c).
 
-### Development status
+[Build and verify the engine](BUILDING.md) · [Development branch](https://github.com/rzkowskii/MSR-3DS/tree/dev) · [Report an issue](https://github.com/rzkowskii/MSR-3DS/issues)
 
-**14 December 2026 · Development build** — The Full conversion produced 253 circuits and 642 garage variants. The new [Time Attack check](BUILDING.md#check-time-attack) verified matching three-lap events in all 253 day and night pairs. The four Starter circuits passed too. A Quick Race in Shinjuku with three rivals ran in Azahar.
-
-On a New 2DS XL, the earlier 1215r3 build loaded five rivals on Pacific 01, saved successfully and resumed twice after sleep. Both races ended early. Performance was mostly around 30 fps in that session. The current build with the new launcher icon still needs a full race on hardware.
-
-The public builder uses the port’s menus while the original front-end layouts are being refined. Event coverage and performance testing are ongoing. Original-model 3DS performance is unverified.
-
-[Developer build and verification notes](BUILDING.md) · [Report an issue](https://github.com/rzkowskii/MSR-3DS/issues)
-
-When reporting problems, include your platform, disc revision, build mode, route and the exact error. Keep disc images, generated game files, personal paths and saves out of issue reports.
+For an issue, include your system, disc revision, build type, route, time of day and the exact error. Leave out personal paths, disc files, converted assets, saves and full logs.
 
 ---
 
-An independent homebrew project by [rzkowskii](https://github.com/rzkowskii). *Metropolis Street Racer*, its audiovisual material and the names and trademarks shown belong to their respective owners. This project has no affiliation with or endorsement from the original developers, publishers or platform holders. Supply your own game and keep the converted pack private.
+An independent homebrew project by [rzkowskii](https://github.com/rzkowskii). *Metropolis Street Racer*, its audiovisual material and the names and trademarks shown belong to their respective owners. This project has no affiliation with or endorsement from the original developers, publishers or platform holders. Supply your own game and keep the converted files private.

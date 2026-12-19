@@ -125,6 +125,7 @@ void menusFlowInit(MenusFlow *f, const MenusPack *pack, MenusPackProbe probe, vo
 	f->state = f->prev = MENUS_BOOT;
 	f->attractReturn = MENUS_TITLE;
 	f->profile.garageSlot = -1;
+	f->trials.circuit = f->trials.slot = -1;
 	f->profile.garageUsable = 3;
 	for (int i = 0; i < 6; i++) f->profile.garageCar[i] = -1;
 	f->discardSlot = -1;
@@ -221,7 +222,8 @@ static const char *homeBlocker(const MenusFlow *f, MenusHomeItem item)
 		if (f->profile.garageSlot == -1) return "Choose a car in Garage first";
 		if (item == MENUS_HOME_STREET && currentCarIsCheat(f)) return "Cheat cars cannot enter Street Racing";
 		return NULL;
-	case MENUS_HOME_INTERNET: return "Online play unavailable";
+	case MENUS_HOME_INTERNET:
+		return f->pack && f->pack->trialAreaCount && f->trialRequest ? NULL : "Online play unavailable";
 	case MENUS_HOME_SAVE:
 		if (f->saveEnabled) return NULL;
 		return f->saveNotice ? f->saveNotice : "Profile saving unavailable";
@@ -432,6 +434,10 @@ const char *menusEventBlocker(const MenusFlow *f, int race)
 
 static void go(MenusFlow *f, MenusState s)
 {
+	if (s == MENUS_TRIAL_SELECT || s == MENUS_SPEED_CITY || s == MENUS_HOME) {
+		f->trialVehicle = NULL;
+		f->launch.trialKind = 0;
+	}
 	f->savedCursor[f->state] = f->cursor;
 	f->prev = f->state;
 	f->state = s;
@@ -460,6 +466,7 @@ static void openCarOptions(MenusFlow *f)
 	f->carPreviewRoof = caoRowValue(&f->carRec, CAO_ROW_DAYTIME);
 	const int n = caoRows(all, &f->carDef, cheat ? CAO_PAGE_FULL : CAO_PAGE_CHALLENGE, cheat, true);
 	f->carRowCount = 0;
+	f->tintRow = 0;
 	for (int i = 0; i < n; i++)
 		if (all[i].kind == CAO_ROW_REGISTRATION || all[i].kind == CAO_ROW_CONTINUE || all[i].choiceCount > 0)
 			f->carRows[f->carRowCount++] = all[i];
@@ -467,7 +474,7 @@ static void openCarOptions(MenusFlow *f)
 	f->cursor = 0;
 }
 
-/* One press on a car options row: A or right takes the next choice, left the one before. */
+/* For inline car options: A or right takes the next choice, left the one before. */
 static void carOptionsStep(MenusFlow *f, bool a, unsigned pressed)
 {
 	if (f->cursor < 0 || f->cursor >= f->carRowCount) return;
@@ -478,6 +485,14 @@ static void carOptionsStep(MenusFlow *f, bool a, unsigned pressed)
 			caoContinue(&f->carRec, &f->carDef, lastPlate);
 			f->carRecStaged = true;
 			go(f, MENUS_PRERACE);
+		}
+		return;
+	}
+	/* E74: WINDOWS opens a non-wrapping list. Keep the previous word until A. */
+	if (row->kind == CAO_ROW_WINDOWS) {
+		if (a) {
+			f->tintRow = f->cursor + 1;
+			f->cursor = (unsigned)f->carRec.windowsTint <= CAO_WINDOWS_MAX ? f->carRec.windowsTint : SAVES_WINDOWS_DEFAULT;
 		}
 		return;
 	}
@@ -519,6 +534,34 @@ static void confirm(MenusFlow *f, MenusConfirmKind kind, MenusState yes, MenusSt
 	f->message = NULL;
 }
 
+/* The preview and the race setup must agree even after a saved target is restored. */
+MenusEventTimes menusEventTimes(const MenusFlow *f, int race)
+{
+	MenusEventTimes t = {0};
+	const MenusEvent *e = eventAt(f, race);
+	if (!e || menusChapterRulesBlocker(e)) return t;
+	float base = strtof(menusVar(f->pack, "GeneralCarBaseTime", "0"), NULL);
+	float fast = strtof(menusVar(f->pack, "GeneralCarFastestTime", "0"), NULL);
+	if (e->mode == EVENT_TIMED_RUN)
+		t.timedRunDefaultMs = kudosTimedRunDefaultMs(e->timeMs, kudosChapterByte(e->chapter, KUDOS_CHAPTER_INDEX), base, fast);
+	else if (e->mode == EVENT_HOTLAP)
+		t.hotlapDefaultMs = kudosHotlapDefaultMs(e->timeMs, kudosChapterByte(e->chapter, KUDOS_CHAPTER_INDEX), base, fast);
+	t.timedRunLimitMs = t.timedRunDefaultMs;
+	int32_t remembered = (int32_t)f->profile.savedTimedRunTarget100[race] * 100;
+	if (remembered >= 1000 && remembered <= t.timedRunDefaultMs && remembered % 1000 == 0)
+		t.timedRunLimitMs = remembered;
+	t.hotlapTargetMs = t.hotlapDefaultMs;
+	remembered = (int32_t)f->profile.savedHotlapTarget100[race] * 100;
+	/* 0x8c06581c (T4, E71, decompile only): the saved request (field2 * 100) counts only when the record's
+	 * attempted bit is set, else the stage default; it is clamped to [1000 ms, default] (0x8c084c60), so it can
+	 * only be lowered. */
+	if (t.hotlapTargetMs > 0 && (f->profile.raceFlags[race] & FLAG_ATTEMPTED) && remembered > 0) {
+		if (remembered < 1000) remembered = 1000;
+		if (remembered < t.hotlapTargetMs) t.hotlapTargetMs = remembered;
+	}
+	return t;
+}
+
 static void openEvents(MenusFlow *f, int chapter)
 {
 	const MenusChapter *c = &f->pack->chapters[chapter];
@@ -536,9 +579,42 @@ static int circuitBrowserIndex(MenusSource source)
 	return source == MENUS_SRC_TIMEATTACK ? 1 : 0;
 }
 
+/* Count on entry to City Select. Use the same filter when filling the
+ * selected list, so labels, the shortcut and actual unlocks agree. */
+static int areaCircuits(const MenusFlow *f, int area, int *list, int *preview)
+{
+	const int saved = f->savedCircuitCursor[circuitBrowserIndex(f->source)][area];
+	if (preview) *preview = -1;
+	const char *name = menusAreaName(f, area);
+	size_t n = strlen(name);
+	int count = 0;
+	for (int i = 0; i < f->pack->circuitCount; i++) {
+		const MenusCircuit *entry = &f->pack->circuits[i];
+		const char *c = entry->circuit;
+		if (strncmp(c, name, n) || c[n] != ' ') continue;
+		if (f->source == MENUS_SRC_TIMEATTACK && !menusTimeAttackCircuitAvailable(f, entry)) continue;
+		if (preview && (count == 0 || count == saved)) *preview = i;
+		if (list) list[count] = i;
+		count++;
+	}
+	return count;
+}
+
+int menusNextOpenArea(const MenusFlow *f)
+{
+	if (f->source != MENUS_SRC_TIMEATTACK) return -1;
+	for (int step = 1; step < f->areaCount; step++) {
+		int area = (f->area + step) % f->areaCount;
+		if (f->areaOpen[area]) return area;
+	}
+	return -1;
+}
+
 static void openCity(MenusFlow *f, MenusSource source)
 {
 	f->source = source;
+	for (int a = 0; a < f->areaCount; a++)
+		f->areaOpen[a] = areaCircuits(f, a, NULL, &f->areaPreview[a]);
 	go(f, MENUS_CITY);
 	f->cursor = f->savedCityCursor[circuitBrowserIndex(source)];
 	if (f->cursor >= f->areaCount) f->cursor = 0;
@@ -546,16 +622,8 @@ static void openCity(MenusFlow *f, MenusSource source)
 
 static void openCircuits(MenusFlow *f, int area)
 {
-	const char *name = menusAreaName(f, area);
-	size_t n = strlen(name);
 	f->area = area;
-	f->circuitCount = 0;
-	for (int i = 0; i < f->pack->circuitCount; i++) {
-		const MenusCircuit *entry = &f->pack->circuits[i];
-		if (f->source == MENUS_SRC_TIMEATTACK && !menusTimeAttackCircuitAvailable(f, entry)) continue;
-		const char *c = entry->circuit;
-		if (!strncmp(c, name, n) && c[n] == ' ') f->circuitList[f->circuitCount++] = i;
-	}
+	f->circuitCount = areaCircuits(f, area, f->circuitList, NULL);
 	go(f, MENUS_CIRCUITS);
 	f->cursor = f->savedCircuitCursor[circuitBrowserIndex(f->source)][area];
 	if (f->cursor >= f->circuitCount) f->cursor = 0;
@@ -619,10 +687,17 @@ const MenusVehicle *menusSelectedVehicle(const MenusFlow *f)
 	return &f->pack->vehicles[f->vehicleChoice-1];
 }
 
+const MenusVehicle *menusRaceVehicle(const MenusFlow *f)
+{
+	if (!f || !f->trialVehicle) return menusSelectedVehicle(f);
+	/* NULL is the per-circuit root selection, even when a different car is owned. */
+	return f->trialVehicle == &f->pack->trialRoot ? NULL : f->trialVehicle;
+}
+
 bool menusVehiclePath(const MenusFlow *f, const char *root, const char *dir,
                      const char *file, char *out, size_t size)
 {
-	const MenusVehicle *vehicle=menusSelectedVehicle(f);
+	const MenusVehicle *vehicle=menusRaceVehicle(f);
 	int n=vehicle && !vehicle->sharedCircuit ? snprintf(out,size,"%svehicles/%s/%s%s",root,vehicle->slug,dir,file) :
 	                snprintf(out,size,"%s%s%s",root,dir,file);
 	return n>=0 && (size_t)n<size;
@@ -729,6 +804,60 @@ static int32_t quickOppCycle(const MenusFlow *f, int32_t cur, int dir)
 	return (int32_t)list[pos];
 }
 
+void menusQuickAdjust(MenusFlow *f, int row, unsigned pressed)
+{
+	if (f->state != MENUS_PRERACE || f->source != MENUS_SRC_QUICK ||
+	    !(pressed & (MENUS_BTN_A | MENUS_BTN_LEFT | MENUS_BTN_RIGHT))) return;
+	const int move = (pressed & MENUS_BTN_LEFT) ? -1 : 1;
+	if (row == MENUS_PRERACE_QUICK_LAPS) {
+		const int index = quickLapIndex(f->quickLaps);
+		f->quickLaps = quickLapCounts[(index + move + QUICK_LAP_OPTIONS) % QUICK_LAP_OPTIONS];
+	} else if (row == MENUS_PRERACE_QUICK_TIME) {
+		f->quickTimeOfDay = (f->quickTimeOfDay + move + MR_TOD_MAX + 1) % (MR_TOD_MAX + 1);
+	} else if (row == MENUS_PRERACE_QUICK_WEATHER) {
+		const int choices = MR_WEATHER_MAX - MR_WEATHER_RANDOM + 1;
+		f->quickWeather = (f->quickWeather - MR_WEATHER_RANDOM + move + choices) % choices + MR_WEATHER_RANDOM;
+	} else if (row >= MENUS_PRERACE_QUICK_OPP1 && row <= MENUS_PRERACE_QUICK_OPP5) {
+		const int slot = row - MENUS_PRERACE_QUICK_OPP1;
+		/* 0x8c0c6e68: clicking an occupied slot clears it. */
+		if ((pressed & MENUS_BTN_A) && f->quickOppCar[slot] >= 0) f->quickOppCar[slot] = -1;
+		else f->quickOppCar[slot] = quickOppCycle(f, f->quickOppCar[slot], move);
+		f->message = NULL;
+	} else if (row == MENUS_PRERACE_QUICK_HANDICAP && menusQuickOppCount(f) == 1) {
+		int h = f->quickHandicapSec + move;
+		if (h < -60) h = -60;
+		if (h > 60) h = 60;
+		f->quickHandicapSec = h;
+		f->message = NULL;
+	}
+}
+
+/* 3DS shortcut. Keep the driver's choices. Use distinct unlocked cars before
+ * repeating a model when the current garage has fewer than five choices. */
+int menusQuickFill(MenusFlow *f)
+{
+	if (!f->pack || f->state != MENUS_PRERACE || f->source != MENUS_SRC_QUICK) return 0;
+	int added = 0, next = 0;
+	for (int slot = 0; slot < 5; ++slot) {
+		if (f->quickOppCar[slot] >= 0) continue;
+		int first = -1;
+		for (int i = 0; i < f->pack->carCount && i < CAR_LIST_MAX; ++i) {
+			const int car = (next + i) % f->pack->carCount;
+			if (!quickCarEligible(f, car)) continue;
+			if (first < 0) first = car;
+			bool used = false;
+			for (int j = 0; j < 5; ++j) used |= f->quickOppCar[j] == car;
+			if (!used) { first = car; break; }
+		}
+		if (first < 0) break;
+		f->quickOppCar[slot] = first;
+		next = first + 1;
+		++added;
+	}
+	if (added) f->message = NULL;
+	return added;
+}
+
 static bool demoIsTesting(const char *name)
 {
 	return name && !strncmp(name, "TESTING", 7);
@@ -740,11 +869,33 @@ static int nextPublicDemo(const MenusPack *p, int cur, int dir)
 	int pub[MENUS_MAX_DEMOS], n = 0;
 	for (int i = 0; i < p->demoCount && i < MENUS_MAX_DEMOS; i++)
 		if (!demoIsTesting(p->demos[i].name)) pub[n++] = i;
-	if (!n) return cur % p->demoCount;
+	if (!n) return -1;
 	int pos = 0;
 	for (int i = 0; i < n; i++) if (pub[i] == cur) { pos = i; break; }
 	if (dir != 0) pos = (pos + (dir < 0 ? -1 : 1) + n) % n;
 	return pub[pos];
+}
+
+/* E24: Options and the idle title both run an AI-only field. Their
+ * overlays and destinations on return differ, their race setup does not. */
+static void launchPackDemo(MenusFlow *f, int idx, const char *dir, bool attract)
+{
+	const MenusDemo *d = &f->pack->demos[idx];
+	memset(&f->launch, 0, sizeof f->launch);
+	for (int i = 0; i < 5; i++) f->launch.quickOppCar[i] = -1;
+	f->launch.source = MENUS_SRC_QUICK;
+	f->launch.raceIndex = -1;
+	f->launch.chapter = -1;
+	f->launch.mode = EVENT_STREET_RACE;
+	f->launch.laps = 0;
+	f->launch.circuitCount = 1;
+	f->launch.targetMs = -1;
+	f->launch.circuit = d->circuit;
+	f->launch.packDir = dir;
+	f->launch.watchDemo = true;
+	f->launch.demoIndex = idx;
+	f->launch.demoMode = attract;
+	f->launch.demoTimeoutSec = d->timeoutSec > 0 ? (float)d->timeoutSec : 90.0f;
 }
 
 static const char *practicePack(const MenusFlow *f, int stage, MenusPackProbe probe, void *user, const char **dir)
@@ -830,14 +981,19 @@ static int itemCount(const MenusFlow *f)
 	case MENUS_ATTRACT: return f->attractReturn == MENUS_OPTIONS ? 2 : 1;
 	case MENUS_MODE: return 2;
 	case MENUS_HOME: return MENUS_HOME_COUNT;
+	case MENUS_INTERNET: return INTERNET_ROWS;
+	case MENUS_TRIAL_CREATE: return TRIAL_ROWS;
+	case MENUS_TRIAL_SELECT: return f->trials.count + 1;
+	case MENUS_SPEED_CAR: return MENUS_SPEED_CARS + 1;
+	case MENUS_SPEED_CITY: return MENUS_SPEED_EVENTS + 1;
 	case MENUS_GARAGE: return 1+(f->pack ? f->pack->vehicleCount : 0);
 	case MENUS_CAR_CHALLENGE: { int cars[CAR_LIST_MAX]; return evcCars(f, cars, CAR_LIST_MAX); }
-	case MENUS_CAR_OPTIONS: return f->carRowCount;
+	case MENUS_CAR_OPTIONS: return f->tintRow ? CAO_WINDOWS_MAX + 1 : f->carRowCount;
 	case MENUS_WELCOME: return MENUS_WELCOME_COUNT;
 	case MENUS_CHAPTERS: return f->pack ? f->pack->chapterCount : 0;
 	case MENUS_EVENTS: return f->eventCount;
 	case MENUS_CITY: return f->areaCount;
-	case MENUS_CIRCUITS: return f->circuitCount;
+	case MENUS_CIRCUITS: return f->circuitCount ? f->circuitCount : menusNextOpenArea(f) >= 0;
 	case MENUS_PRERACE:
 		if (f->source == MENUS_SRC_QUICK) return MENUS_PRERACE_QUICK_COUNT;
 		if (f->source == MENUS_SRC_CHAPTER) return menusPracticeItem(f) + 1;
@@ -882,7 +1038,7 @@ static bool itemSelectable(const MenusFlow *f, int i)
 		return true;
 	case MENUS_HOME: return i != MENUS_HOME_SAVE || menusHomeSaveShown(f);   /* the original has no such button then */
 	case MENUS_FILE_SAVE: return menusFileSaveHas(f, i);
-	case MENUS_OPTIONS: return i != MENUS_OPT_RADIO;
+	case MENUS_OPTIONS: return i != MENUS_OPT_RADIO || f->stereoAvailable;
 	default: return true;
 	}
 }
@@ -899,11 +1055,20 @@ MenusCue menusFlowTakeCue(MenusFlow *f)
 	return cue;
 }
 
+/* Read once per selection, never once per frame. Launch reads and validates the file again. */
+static void refreshTrialPreview(MenusFlow *f)
+{
+	f->trials.preview = (MenusTrialEntry){0};
+	if (f->cursor >= 0 && f->cursor < f->trials.count && f->trialRequest)
+		f->trialRequest(f, TRIAL_READ, &f->trials.preview);
+}
+
 void menusFlowFocusItem(MenusFlow *f, int item)
 {
 	if (item < 0 || item >= itemCount(f) || !itemSelectable(f, item)) return;
 	if (f->state == MENUS_CHAPTERS && item != f->cursor) raiseCue(f, MENUS_CUE_NAVIGATE);
 	f->cursor = item;
+	if (f->state == MENUS_TRIAL_SELECT) refreshTrialPreview(f);
 	f->scroll = 0;
 	f->idleFrames = 0;
 }
@@ -1010,6 +1175,7 @@ static void moveCursor(MenusFlow *f, int dir)
 static void startRace(MenusFlow *f, int race, const char *packDir, bool freeDrive)
 {
 	const MenusEvent *e = eventAt(f, race);
+	f->launch = (MenusLaunch){0};
 	f->launch.source = f->source;
 	f->launch.raceIndex = freeDrive ? -1 : race;
 	f->launch.chapter = e ? e->chapter : -1;
@@ -1067,6 +1233,127 @@ static void startRace(MenusFlow *f, int race, const char *packDir, bool freeDriv
 	go(f, MENUS_RACE);
 }
 
+static MenusState trialReturn(const MenusLaunch *launch)
+{
+	return launch->trialKind == MENUS_TRIAL_SPEED ? MENUS_SPEED_CITY : MENUS_TRIAL_SELECT;
+}
+
+static MenusAction launchTrial(MenusFlow *f, bool speed)
+{
+	MenusTrialEntry e = {0};
+	const char *why = f->trialRequest(f, speed ? TRIAL_BORROW : TRIAL_READ, &e);
+	if (why) { f->message = why; return MENUS_ACT_NONE; }
+	if (!e.vehicle || e.circuit < 0 || e.circuit >= f->pack->circuitCount ||
+	    (unsigned)e.weather > MR_WEATHER_MAX) {
+		f->message = "Trial data unavailable";
+		return MENUS_ACT_NONE;
+	}
+	/* Probe the loan itself. Neither a locked course nor an unowned model in the
+	 * regular browsers prevents a loan, but the installed assets must be readable. */
+	const char *dir = NULL;
+	f->trialVehicle = e.vehicle;
+	why = menusPackStatusBlocker(menusCircuitPackStatus(&f->pack->circuits[e.circuit], f->probe, f->probeUser, &dir));
+	if (why) {
+		f->trialVehicle = NULL;
+		f->message = why;
+		return MENUS_ACT_NONE;
+	}
+	int city = f->cursor;
+	f->source = MENUS_SRC_TIMEATTACK;
+	f->selectedCircuit = e.circuit;
+	startRace(f, -1, dir, false);
+	f->launch.trialKind = speed ? MENUS_TRIAL_SPEED : MENUS_TRIAL_FILE;
+	f->launch.speedCity = speed ? city : -1;
+	f->launch.trialCar = e.car;
+	f->launch.ghostAttack = false;
+	int32_t rain, fog;
+	mrWeatherSplit(e.weather, 0, &rain, &fog);
+	f->launch.rain = rain;
+	f->launch.fog = fog;
+	return MENUS_ACT_START_RACE;
+}
+
+static int nextTrialCar(const MenusFlow *f, int slot, int step)
+{
+	for (int i = 0; i < SAVES_GARAGE_SLOTS; i++) {
+		slot = (slot + step + SAVES_GARAGE_SLOTS) % SAVES_GARAGE_SLOTS;
+		if (slot < f->profile.garageUsable && f->profile.garageCar[slot] >= 0) return slot;
+	}
+	return -1;
+}
+
+static void nextTrialName(MenusTrials *t)
+{
+	int start = t->name[0] == 'T' && t->name[1] >= '0' && t->name[1] <= '9' &&
+	            t->name[2] >= '0' && t->name[2] <= '9' ? (t->name[1] - '0') * 10 + t->name[2] - '0' : 0;
+	for (int i = 1; i <= 100; i++) {
+		int n = (start + i) % 100;
+		t->name[0] = 'T'; t->name[1] = '0' + n / 10; t->name[2] = '0' + n % 10; t->name[3] = 0;
+		int j = 0;
+		while (j < t->count && strcmp(t->files[j], t->name)) j++;
+		if (j == t->count) return;
+	}
+}
+
+static void trialPage(MenusFlow *f, bool create)
+{
+	if (!f->trialRequest) { f->message = "Trial storage unavailable"; return; }
+	MenusTrials *t = &f->trials;
+	if (create && (f->profile.garageSlot < 0 || f->profile.ownedCount < 1)) {
+		f->message = "Win a car in Your Garage first";
+		return;
+	}
+	if (create && !f->saveEnabled) { f->message = "Trial storage unavailable"; return; }
+	f->message = f->trialRequest(f, TRIAL_LIST, NULL);
+	if (f->message) return;
+	if (create) {
+		t->circuit = -1;
+		t->slot = f->profile.garageSlot;
+		t->letter = t->weather = 0;
+		t->picking = false;
+		nextTrialName(t);
+	}
+	go(f, create ? MENUS_TRIAL_CREATE : MENUS_TRIAL_SELECT);
+	f->cursor = 0;
+	if (!create) refreshTrialPreview(f);
+}
+
+static void trialCreateStep(MenusFlow *f, bool a, bool b, unsigned pressed)
+{
+	MenusTrials *t = &f->trials;
+	if (b || (a && f->cursor == TRIAL_BACK)) { go(f, MENUS_INTERNET); return; }
+	int step = (pressed & MENUS_BTN_LEFT) ? -1 : 1;
+	bool turn = (pressed & (MENUS_BTN_LEFT | MENUS_BTN_RIGHT)) != 0;
+	if (pressed) f->message = NULL;
+	if (f->cursor == TRIAL_CIRCUIT && a) {
+		t->picking = true;
+		openCity(f, MENUS_SRC_TIMEATTACK);
+	} else if (f->cursor == TRIAL_WEATHER && (turn || a)) {
+		t->weather = (t->weather + step + MR_WEATHER_MAX + 1) % (MR_WEATHER_MAX + 1);
+	} else if (f->cursor == TRIAL_CAR && (turn || a)) {
+		int slot = nextTrialCar(f, t->slot, step);
+		if (slot >= 0 && slot != t->slot) t->slot = slot;
+		else f->message = "This is your only garage car";
+	} else if (f->cursor == TRIAL_NAME) {
+		if (pressed & MENUS_BTN_L) t->letter = (t->letter + 2) % 3;
+		if (pressed & MENUS_BTN_R) t->letter = (t->letter + 1) % 3;
+		if (a) nextTrialName(t);
+		if (turn) {
+			const char keys[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+			const char *at = strchr(keys, t->name[t->letter]);
+			if (at) t->name[t->letter] = keys[(at - keys + 36 + step) % 36];
+		}
+	} else if (f->cursor == TRIAL_SAVE && a) {
+		const char *why = f->trialRequest(f, TRIAL_WRITE, NULL);
+		if (why) { f->message = why; return; }
+		trialPage(f, false);
+		if (f->state == MENUS_TRIAL_SELECT) {
+			for (int i = 0; i < t->count; i++) if (!strcmp(t->files[i], t->name)) menusFlowFocusItem(f, i);
+			f->message = "Trial saved. Select to drive";
+		}
+	}
+}
+
 const char *menusFlowAdvanceTimedRun(MenusFlow *f)
 {
 	const MenusEvent *e = eventAt(f, f->launch.raceIndex);
@@ -1089,6 +1376,7 @@ const char *menusFlowAdvanceTimedRun(MenusFlow *f)
 
 MenusState menusDemoReturn(const MenusLaunch *launch)
 {
+	if (launch->demoMode) return MENUS_TITLE;
 	return launch->exhibition ? MENUS_GARAGE : launch->demoIndex >= 0 ? MENUS_OPTIONS : MENUS_PRERACE;
 }
 
@@ -1097,7 +1385,8 @@ void menusFlowLoadFailed(MenusFlow *f, const char *message)
 	if (f->state != MENUS_RACE) return;
 	/* A demo launched from Options has no Chapter event to show on the pre-race page. */
 	MenusState selection = MENUS_PRERACE;
-	if (f->launch.watchDemo) selection = menusDemoReturn(&f->launch);
+	if (f->launch.trialKind) selection = trialReturn(&f->launch);
+	else if (f->launch.watchDemo) selection = menusDemoReturn(&f->launch);
 	else if (f->launch.freeDrive && f->prev == MENUS_PRACTICE_STAGES) selection = MENUS_PRACTICE_STAGES;
 	go(f, selection);
 	f->message = message;
@@ -1122,7 +1411,7 @@ void menusFlowRaceFinished(MenusFlow *f, const MenusRaceResult *r)
 	if (f->state != MENUS_RACE && f->state != MENUS_PAUSE && f->state != MENUS_CONFIRM) return;
 	f->result = *r;
 	int circuit = f->selectedCircuit;
-	if (f->launch.source == MENUS_SRC_TIMEATTACK && f->pack && circuit >= 0 &&
+	if (f->launch.source == MENUS_SRC_TIMEATTACK && f->launch.trialKind != MENUS_TRIAL_SPEED && f->pack && circuit >= 0 &&
 	    circuit < f->pack->circuitCount && r->finished && !r->abandoned && !r->timedOut &&
 	    r->bestLapMs > 0 && r->bestLapMs < MENUS_NO_TIME) {
 		int32_t *best = &f->timeAttackBestMs[circuit];
@@ -1146,10 +1435,7 @@ void menusFlowRaceFinished(MenusFlow *f, const MenusRaceResult *r)
 		f->resultUnlocked = raceFlagCount(&f->profile, f->pack) - before;
 		f->resultNewRace = f->resultUnlocked > 0;
 		f->resultChapterDone = f->profile.highestChapter > hi;
-		/* 0x8c0194ac -> 0x8c0c4b70 -> 0x8c0c4e44: Final Chapter unlock triggers Endgame -> Credits. */
-		f->resultFinalChapter = f->pack && f->pack->chapterCount >= 2 &&
-		                        hi == f->pack->chapterCount - 2 &&
-		                        f->profile.highestChapter == f->pack->chapterCount - 1;
+		/* fsessCommitResult decides Endgame from the verified chapter change. */
 	}
 	go(f, MENUS_RESULTS);
 	f->cursor = MENUS_RESULT_CONTINUE;
@@ -1180,6 +1466,7 @@ static void homeSelect(MenusFlow *f)
 		break;
 	case MENUS_HOME_TIMEATTACK: openCity(f, MENUS_SRC_TIMEATTACK); break;
 	case MENUS_HOME_QUICK: openCity(f, MENUS_SRC_QUICK); break;
+	case MENUS_HOME_INTERNET: go(f, MENUS_INTERNET); break;
 	case MENUS_HOME_OPTIONS: go(f, MENUS_OPTIONS); break;
 	case MENUS_HOME_QUIT: confirm(f, MENUS_CONFIRM_QUIT_GAME, MENUS_TITLE, MENUS_HOME); break;
 	default: break;
@@ -1311,12 +1598,18 @@ MenusAction menusFlowStep(MenusFlow *f, unsigned pressed)
 		if (a || (pressed & MENUS_BTN_START)) { go(f, MENUS_MODE); f->cursor = 0; break; }
 		if (f->pack && f->pack->demoCount &&
 		    f->idleFrames >= (unsigned)menusVarInt(f->pack, "RunDemo", 1800)) {
+			const int idx = nextPublicDemo(f->pack, f->demoIndex, 0);
+			if (idx < 0) { f->idleFrames = 0; break; }
+			f->demoIndex = idx;
 			f->attractReturn = MENUS_TITLE;
 			go(f, MENUS_ATTRACT);
 		}
 		break;
 	case MENUS_ATTRACT: {
-		if (!f->pack || !f->pack->demoCount) { go(f, f->attractReturn); break; }
+		if (!f->pack || !f->pack->demoCount || nextPublicDemo(f->pack, f->demoIndex, 0) < 0) {
+			go(f, f->attractReturn);
+			break;
+		}
 		if (f->attractReturn == MENUS_OPTIONS) {
 			if (b || (a && f->cursor == 1)) { go(f, MENUS_OPTIONS); break; }
 			if (pressed & MENUS_BTN_LEFT) f->demoIndex = nextPublicDemo(f->pack, f->demoIndex, -1);
@@ -1330,20 +1623,7 @@ MenusAction menusFlowStep(MenusFlow *f, unsigned pressed)
 				const char *why = k ? menusPackStatusBlocker(menusCircuitPackStatus(k, f->probe, f->probeUser, &dir))
 				                    : "Demo circuit not in catalog";
 				if (why) { f->message = why; break; }
-				memset(&f->launch, 0, sizeof f->launch);
-				for (int i = 0; i < 5; i++) f->launch.quickOppCar[i] = -1;
-				f->launch.source = MENUS_SRC_QUICK;
-				f->launch.raceIndex = -1;
-				f->launch.chapter = -1;
-				f->launch.mode = EVENT_STREET_RACE;
-				f->launch.laps = 0;
-				f->launch.circuitCount = 1;
-				f->launch.targetMs = -1;
-				f->launch.circuit = d->circuit;
-				f->launch.packDir = dir;
-				f->launch.watchDemo = true;
-				f->launch.demoIndex = idx;
-				f->launch.demoTimeoutSec = d->timeoutSec > 0 ? (float)d->timeoutSec : 90.0f;
+				launchPackDemo(f, idx, dir, false);
 				go(f, MENUS_RACE);
 				return MENUS_ACT_START_RACE;
 			}
@@ -1354,30 +1634,17 @@ MenusAction menusFlowStep(MenusFlow *f, unsigned pressed)
 			for (int k = 0; k < f->pack->demoCount; k++) {
 				int idx = (f->demoIndex + k) % f->pack->demoCount;
 				const MenusDemo *d = &f->pack->demos[idx];
-				if (d->timeoutSec <= 0) continue;
+				if (d->timeoutSec <= 0 || demoIsTesting(d->name)) continue;
 				const char *dir = menusCircuitPackDir(f, d->circuit);
 				if (!dir) continue;
-				memset(&f->launch, 0, sizeof f->launch);
-				for (int i = 0; i < 5; i++) f->launch.quickOppCar[i] = -1;
-				f->launch.source = MENUS_SRC_QUICK;
-				f->launch.raceIndex = -1;
-				f->launch.chapter = -1;
-				f->launch.mode = 5;
-				f->launch.laps = 0;
-				f->launch.circuitCount = 1;
-				f->launch.targetMs = -1;
-				f->launch.circuit = d->circuit;
-				f->launch.packDir = dir;
-				f->launch.freeDrive = true;
-				f->launch.demoMode = true;
-				f->launch.demoTimeoutSec = (float)d->timeoutSec;
-				f->demoIndex = (idx + 1) % f->pack->demoCount;
+				launchPackDemo(f, idx, dir, true);
+				f->demoIndex = nextPublicDemo(f->pack, idx, 1);
 				return MENUS_ACT_START_DEMO;
 			}
 		}
 		int timeout = f->pack->demos[f->demoIndex % f->pack->demoCount].timeoutSec * 60;
 		if (pressed || f->frames >= (unsigned)timeout) {
-			f->demoIndex = (f->demoIndex + 1) % f->pack->demoCount;
+			f->demoIndex = nextPublicDemo(f->pack, f->demoIndex, 1);
 			go(f, f->attractReturn);
 		}
 		break;
@@ -1458,7 +1725,13 @@ MenusAction menusFlowStep(MenusFlow *f, unsigned pressed)
 		}
 		break;
 	case MENUS_CAR_OPTIONS:
-		if (b) go(f, MENUS_CAR_CHALLENGE);
+		if (f->tintRow) {
+			if (a || b) {
+				if (!b) caoRowApply(&f->carRec, &f->carDef, CAO_ROW_WINDOWS, f->cursor, NULL);
+				f->cursor = f->tintRow - 1;
+				f->tintRow = 0;
+			}
+		} else if (b) go(f, MENUS_CAR_CHALLENGE);
 		else carOptionsStep(f, a, pressed);
 		break;
 	case MENUS_GARAGE:
@@ -1559,48 +1832,79 @@ MenusAction menusFlowStep(MenusFlow *f, unsigned pressed)
 		else if (a && f->eventCount && menusEventAvailable(f, f->eventList[f->cursor])) {
 			f->selectedEvent = f->eventList[f->cursor];
 			const MenusEvent *e = eventAt(f, f->selectedEvent);
-			f->timedRunDefaultMs = 0;
-			f->hotlapDefaultMs = 0;
-			if (e && !menusChapterRulesBlocker(e)) {
-				float base = strtof(menusVar(f->pack, "GeneralCarBaseTime", "0"), NULL);
-				float fast = strtof(menusVar(f->pack, "GeneralCarFastestTime", "0"), NULL);
-				if (e->mode == EVENT_TIMED_RUN)
-					f->timedRunDefaultMs = kudosTimedRunDefaultMs(e->timeMs, kudosChapterByte(e->chapter, KUDOS_CHAPTER_INDEX), base, fast);
-				else if (e->mode == EVENT_HOTLAP)
-					f->hotlapDefaultMs = kudosHotlapDefaultMs(e->timeMs, kudosChapterByte(e->chapter, KUDOS_CHAPTER_INDEX), base, fast);
-			}
+			const MenusEventTimes times = menusEventTimes(f, f->selectedEvent);
+			f->timedRunDefaultMs = times.timedRunDefaultMs;
+			f->hotlapDefaultMs = times.hotlapDefaultMs;
+			f->timedRunLimitMs = times.timedRunLimitMs;
+			f->hotlapTargetMs = times.hotlapTargetMs;
 			f->handicapSec = e && e->mode == EVENT_ONE_ON_ONE ? f->profile.savedHandicap[f->selectedEvent] : 0;
 			EvpChoice request;
 			f->requestValue = e && !menusChapterRulesBlocker(e) &&
 			    evpChoice(e, !f->settings.metric, f->profile.raceFlags[f->selectedEvent],
 			              f->profile.savedRequest[f->selectedEvent], &request) ? request.value : 0;
-			f->timedRunLimitMs = f->timedRunDefaultMs;
-			int32_t remembered = (int32_t)f->profile.savedTimedRunTarget100[f->selectedEvent] * 100;
-			if (remembered >= 1000 && remembered <= f->timedRunDefaultMs && remembered % 1000 == 0)
-				f->timedRunLimitMs = remembered;
-			f->hotlapTargetMs = f->hotlapDefaultMs;
-			remembered = (int32_t)f->profile.savedHotlapTarget100[f->selectedEvent] * 100;
-			/* 0x8c06581c (T4, E71, decompile only): the saved request (field2 * 100) counts only when the record's
-			 * attempted bit is set, else the stage default; it is clamped to [1000 ms, default] (0x8c084c60), so it can
-			 * only be lowered. */
-			if (f->hotlapTargetMs > 0 && (f->profile.raceFlags[f->selectedEvent] & FLAG_ATTEMPTED) && remembered > 0) {
-				if (remembered < 1000) remembered = 1000;
-				if (remembered < f->hotlapTargetMs) f->hotlapTargetMs = remembered;
-			}
 			go(f, MENUS_PRERACE);
 		}
 		break;
+	case MENUS_INTERNET:
+		if (b || (a && f->cursor == INTERNET_BACK)) go(f, MENUS_HOME);
+		else if (a && f->cursor == INTERNET_SPEED) go(f, MENUS_SPEED_CAR);
+		else if (a && f->cursor == INTERNET_BROWSER) f->message = "Online play unavailable";
+		else if (a) trialPage(f, f->cursor == INTERNET_CREATE);
+		else if (pressed) f->message = NULL;
+		break;
+	case MENUS_SPEED_CAR:
+		if (b || (a && f->cursor == MENUS_SPEED_CARS)) go(f, MENUS_INTERNET);
+		else if (a) {
+			f->trials.speedCar = f->cursor;
+			go(f, MENUS_SPEED_CITY);
+		}
+		break;
+	case MENUS_SPEED_CITY:
+		if (b || (a && f->cursor == MENUS_SPEED_EVENTS)) go(f, MENUS_SPEED_CAR);
+		else if (a) return launchTrial(f, true);
+		else if (pressed) f->message = NULL;
+		break;
+	case MENUS_TRIAL_SELECT:
+		if (f->cursor != cursorBefore) refreshTrialPreview(f);
+		if (b || (a && f->cursor == f->trials.count)) go(f, MENUS_INTERNET);
+		else if (a) return launchTrial(f, false);
+		else if (pressed) f->message = NULL;
+		break;
+	case MENUS_TRIAL_CREATE:
+		trialCreateStep(f, a, b, pressed);
+		break;
 	case MENUS_CITY:
 		f->savedCityCursor[circuitBrowserIndex(f->source)] = f->cursor;
-		if (b) go(f, MENUS_HOME);
-		else if (a && f->areaCount) openCircuits(f, f->cursor);
+		if (b) {
+			go(f, f->trials.picking ? MENUS_TRIAL_CREATE : MENUS_HOME);
+			f->trials.picking = false;
+		} else if (a && f->areaCount) openCircuits(f, f->cursor);
 		break;
 	case MENUS_CIRCUITS:
 		f->savedCircuitCursor[circuitBrowserIndex(f->source)][f->area] = f->cursor;
-		if (b) { go(f, MENUS_CITY); f->cursor = f->area; }
-		else if (a && f->circuitCount) {
-			f->selectedCircuit = f->circuitList[f->cursor];
-			go(f, MENUS_PRERACE);
+		if (b) {
+			if (f->cursor >= 0 && f->cursor < f->circuitCount)
+				f->areaPreview[f->area] = f->circuitList[f->cursor];
+			go(f, MENUS_CITY);
+			f->cursor = f->area;
+		}
+		else if (a && !f->circuitCount) {
+			int area = menusNextOpenArea(f);
+			if (area >= 0) {
+				f->savedCityCursor[circuitBrowserIndex(f->source)] = area;
+				openCircuits(f, area);
+			}
+		}
+		else if (a) {
+			if (f->trials.picking) {
+				f->trials.circuit = f->circuitList[f->cursor];
+				f->trials.picking = false;
+				go(f, MENUS_TRIAL_CREATE);
+				f->cursor = TRIAL_WEATHER;
+			} else {
+				f->selectedCircuit = f->circuitList[f->cursor];
+				go(f, MENUS_PRERACE);
+			}
 		}
 		break;
 	case MENUS_PRERACE:
@@ -1608,37 +1912,7 @@ MenusAction menusFlowStep(MenusFlow *f, unsigned pressed)
 			confirm(f, MENUS_CONFIRM_ABANDON, listPage(f), MENUS_PRERACE);
 			break;
 		}
-		if (f->source==MENUS_SRC_QUICK && f->cursor==MENUS_PRERACE_QUICK_LAPS &&
-		    (a || (pressed & (MENUS_BTN_LEFT | MENUS_BTN_RIGHT)))) {
-			int index=quickLapIndex(f->quickLaps);
-			int move=(pressed & MENUS_BTN_LEFT) ? -1 : 1;
-			f->quickLaps=quickLapCounts[(index+move+QUICK_LAP_OPTIONS)%QUICK_LAP_OPTIONS];
-		}
-		if (f->source==MENUS_SRC_QUICK && (a || (pressed & (MENUS_BTN_LEFT | MENUS_BTN_RIGHT)))) {
-			const int move=(pressed & MENUS_BTN_LEFT) ? -1 : 1;
-			if (f->cursor==MENUS_PRERACE_QUICK_TIME)
-				f->quickTimeOfDay=(f->quickTimeOfDay+move+MR_TOD_MAX+1)%(MR_TOD_MAX+1);
-			if (f->cursor==MENUS_PRERACE_QUICK_WEATHER) {
-				const int choices=MR_WEATHER_MAX-MR_WEATHER_RANDOM+1;
-				f->quickWeather=(f->quickWeather-MR_WEATHER_RANDOM+move+choices)%choices+MR_WEATHER_RANDOM;
-			}
-			if (f->cursor >= MENUS_PRERACE_QUICK_OPP1 && f->cursor <= MENUS_PRERACE_QUICK_OPP5) {
-				int slot = f->cursor - MENUS_PRERACE_QUICK_OPP1;
-				if (a && f->quickOppCar[slot] >= 0) {
-					f->quickOppCar[slot] = -1; /* 0x8c0c6e68: clicking occupied slot clears it */
-				} else {
-					f->quickOppCar[slot] = quickOppCycle(f, f->quickOppCar[slot], move);
-				}
-				f->message = NULL;
-			}
-			if (f->cursor == MENUS_PRERACE_QUICK_HANDICAP && menusQuickOppCount(f) == 1) {
-				int h = f->quickHandicapSec + move;
-				if (h < -60) h = -60;
-				if (h > 60) h = 60;
-				f->quickHandicapSec = h;
-				f->message = NULL;
-			}
-		}
+		menusQuickAdjust(f, f->cursor, pressed);
 		if (f->source == MENUS_SRC_QUICK && a && f->cursor == MENUS_PRERACE_QUICK_DEMO) {
 			if (menusQuickOppCount(f) < 1) {
 				f->message = "Select at least 1 opponent for Watch Demo";
@@ -1794,6 +2068,14 @@ MenusAction menusFlowStep(MenusFlow *f, unsigned pressed)
 		}
 		break;
 	case MENUS_RESULTS:
+		if (f->launch.trialKind) {
+			if (b || (a && f->cursor == MENUS_RESULT_CONTINUE)) go(f, trialReturn(&f->launch));
+			else if ((pressed & MENUS_BTN_Y) || (a && f->cursor == MENUS_RESULT_RETRY)) {
+				go(f, MENUS_RACE);
+				return MENUS_ACT_START_RACE;
+			}
+			break;
+		}
 		if (b) { go(f, listPage(f)); break; }
 		if (f->result.stageComplete) {
 			if (a && f->cursor == MENUS_RESULT_CONTINUE) {
@@ -1817,13 +2099,14 @@ MenusAction menusFlowStep(MenusFlow *f, unsigned pressed)
 	case MENUS_OPTIONS:
 		if (b || (a && f->cursor == MENUS_OPT_BACK)) go(f, MENUS_HOME);
 		else if (a && f->cursor == MENUS_OPT_RECORDS) openRecords(f);
+		else if (a && f->cursor == MENUS_OPT_RADIO && f->stereoAvailable) return MENUS_ACT_STEREO;
 		else if (pressed & MENUS_BTN_X) go(f, MENUS_CONTROLS);
 		else if (a && f->cursor == MENUS_OPT_SETTINGS) {
 			f->settingsDraft = f->settings;
 			go(f, MENUS_SETTINGS);
 		}
 		else if (a && f->cursor == MENUS_OPT_DEMOS) {
-			if (f->pack && f->pack->demoCount) {
+			if (f->pack && f->pack->demoCount && nextPublicDemo(f->pack, f->demoIndex, 0) >= 0) {
 				f->attractReturn = MENUS_OPTIONS;
 				f->demoIndex = nextPublicDemo(f->pack, f->demoIndex, 0);
 				go(f, MENUS_ATTRACT);
@@ -1976,6 +2259,7 @@ const char *menusStateName(MenusState s)
 		"BOOT", "SPLASH", "TITLE", "ATTRACT", "MODE", "HOME", "GARAGE", "WELCOME", "CHAPTERS", "EVENTS",
 		"CITY", "CIRCUITS", "PRERACE", "RACE", "PAUSE", "RESULTS", "OPTIONS", "RECORDS", "SETTINGS", "CONFIRM",
 		"RECORD_DETAIL", "PRACTICE_STAGES", "CONTROLS", "CAR_CHALLENGE", "CHEATS", "SAVE_SELECT", "PLAYER_DETAILS",
-		"NAME_ENTRY", "FILE_SAVE", "SAVING", "ENDGAME", "CREDITS", "CAR_OPTIONS"};
+		"NAME_ENTRY", "FILE_SAVE", "SAVING", "ENDGAME", "CREDITS", "CAR_OPTIONS",
+		"INTERNET", "SPEED_CAR", "SPEED_CITY", "TRIAL_CREATE", "TRIAL_SELECT"};
 	return s < MENUS_STATE_COUNT ? names[s] : "?";
 }

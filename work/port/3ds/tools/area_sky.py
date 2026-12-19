@@ -77,7 +77,7 @@ def export(area,common,pack,selection='Sky221',extra_textures=(),variants_city=N
     write_texture(common, selection, pack/'textures/stjames_sky.tex')
     for name in extra_textures:
         write_texture(common, name, pack/'textures'/f'{name}.tex')
-    (pack/'sky_selection.txt').write_text('MSRSKY1\n'+selection+'\n')
+    (pack/'sky_selection.txt').write_text('MSRSKY1\n'+selection+'\n', encoding='utf-8', newline='\n')
     if variants_city is not None:
         # optional runtime choice (citytimeSkyChoice, lane 2.4): textures/sky_<SkyCPV>.tex, C = city index + 1
         n=0

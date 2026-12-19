@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Build MSR
+Comment=Create MSR-3DS from your own Dreamcast disc
+Terminal=false
+Icon=media-optical
+Exec=sh -c "exec sh \\"\\$(dirname \\"\\$1\\")/Build MSR.sh\\"" sh %k
+Categories=Game;

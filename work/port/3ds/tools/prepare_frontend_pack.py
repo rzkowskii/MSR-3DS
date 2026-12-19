@@ -8,7 +8,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import frontend_dump as fd  # noqa: E402
 from area_routes import definitions  # noqa: E402
-from race_event import time_ms  # noqa: E402
+from race_event import time_ms, time_ms_scan  # noqa: E402
 from route_pack import race_record  # noqa: E402
 from prepare_kudos import opponent_cars  # noqa: E402
 from prepare_user_assets import vehicle_plate_region
@@ -356,6 +356,67 @@ def car_progression_rows(car_sections, model):
     return group_rows + car_rows
 
 
+def trial_rows(races, routes, locations, extra, front):
+    """Offline pages under Internet. Keep the original route, area and event orders distinct."""
+    if not routes:
+        return []
+    areas = [dict(s["kv"])["Ident"] for s in locations if s["name"] == "AREA"]
+    cities = [dict(s["kv"])["Ident"] for s in locations if s["name"] == "CITY"]
+    if (len(set(areas)) != len(areas) or not 1 <= len(areas) <= 16 or len(cities) != 3 or
+            any(not re.fullmatch("[A-Z]{1,15}", area) for area in areas) or
+            any(r["Area"] not in areas or not r["Ident"].startswith(r["Area"] + " ") for r in routes)):
+        raise ValueError("trial area table disagrees with the route list")
+    rows = [("V", "TrialAreas", ",".join(areas))]
+    # 0x8c0b1d18 resolves each city by name, not by the order in EXTRAS.INI.
+    for i, city in enumerate(cities):
+        matches = [r for r in races if r["mode"] == 2 and dict(r["kv"]).get("Name") == city + " Opel Challenge"]
+        if len(matches) != 1 or matches[0]["chapter"] != -1 or len(matches[0]["circuits"]) != 1:
+            raise ValueError("missing or ambiguous Speed Challenge for " + city)
+        rows.append(("V", "SpeedEvent%d" % i, str(matches[0]["index"])))
+    # 0x8c0b2128 uses these two numbered definitions, even when DreamOn itself is off.
+    cfg = {k: v for s in extra if s["name"] == "GAME VARS" for k, v in s["kv"]}
+    cfg.update(front)
+    for key in ("DreamOnCar", "DreamOnCarColour", "DreamOnNumberplate"):
+        for suffix in ("1", "2"):
+            value = cfg[key + suffix]
+            if not value or clean(value) != value:
+                raise ValueError("invalid " + key + suffix)
+            rows.append(("V", key + suffix, value))
+    return rows
+
+
+def event_row(r):
+    """Keep save slot identity separate from the lap count and target used in play."""
+    kv = dict(r["kv"])   # a repeated Time replaces the one before (parser 0x8c016bac)
+    # Field 5 stays the first Laps=: the save catalog id hashes it, so changing it would set every
+    # profile aside. The laps raced are per circuit (a repeated Laps= replaces the one before) in field 9.
+    laps = int(next((v for k, v in r["kv"] if k == "Laps"), "0") or 0)
+    scanned = None
+    try:
+        tms = time_ms(kv["Time"]) if "Time" in kv else -1
+    except ValueError:
+        # Keep the old missing value for the save catalog. The packet reader and
+        # the original's type 6 scanner also accept a partial time (e.g. 1.OO).
+        tms = -1
+        actual = time_ms_scan(kv["Time"])
+        if actual > 0:
+            scanned = actual
+    th = "-" if r.get("threshold") is None else repr(r["threshold"])
+    row = ("E", str(r["index"]), str(r["chapter"]), str(r["mode"]), th, str(laps), str(tms),
+           ",".join(r["circuits"]))
+    circuit_laps = []
+    for key, value in r["kv"]:
+        if key.lower() == "circuit":
+            circuit_laps.append(0)
+        elif key.lower() == "laps" and circuit_laps:
+            circuit_laps[-1] = int(value)
+    if scanned or len(r["circuits"]) > 1 or (len(circuit_laps) == 1 and circuit_laps[0] != laps):
+        row += (",".join(str(count) for count in circuit_laps),)
+    if scanned:
+        row += (str(scanned),)
+    return row
+
+
 def build_records(disc, lang="en", root_circuit=None, installed=(), circuit_packs=None,
                   packed_car=None, packed_car_id=None, packed_paint_slot=None, packed_render_model=None,
                   packed_vehicle_label=None, *, catalog=None):
@@ -420,32 +481,14 @@ def build_records(disc, lang="en", root_circuit=None, installed=(), circuit_pack
     for c in model["chapters"]:
         recs.append(("C", str(c["index"]), repr(c["cum_base"]), str(c["races"][0] if c["races"] else 0),
                      str(len(c["races"])), clean(c["name"] or "")))
-    for r in model["races"]:
-        kv = dict(r["kv"])   # a repeated Time replaces the one before (parser 0x8c016bac)
-        # Field 5 stays the first Laps=: the save catalog id hashes it, so changing it would set every
-        # profile aside. The laps raced are per circuit (a repeated Laps= replaces the one before) in field 9.
-        laps = int(next((v for k, v in r["kv"] if k == "Laps"), "0") or 0)
-        try:
-            tms = time_ms(kv["Time"]) if "Time" in kv else -1
-        except ValueError:
-            tms = -1
-        th = "-" if r.get("threshold") is None else repr(r["threshold"])
-        row = ("E", str(r["index"]), str(r["chapter"]), str(r["mode"]), th, str(laps), str(tms),
-               ",".join(r["circuits"]))
-        circuit_laps = []
-        for key, value in r["kv"]:
-            if key.lower() == "circuit":
-                circuit_laps.append(0)
-            elif key.lower() == "laps" and circuit_laps:
-                circuit_laps[-1] = int(value)
-        if len(r["circuits"]) > 1 or (len(circuit_laps) == 1 and circuit_laps[0] != laps):
-            row += (",".join(str(count) for count in circuit_laps),)
-        recs.append(row)
+    recs.extend(event_row(r) for r in model["races"])
     recs.extend(rule_rows(model))
     recs.extend(car_progression_rows(car_sections, model))
     recs.extend(rival_rows(disc, model))
     routes = route_definitions(disc)
-    zones = area_zones(fd.parse_ini(disc.read("LOCATIONS.INI").decode("latin1")))[0] if routes else None
+    locations = fd.parse_ini(disc.read("LOCATIONS.INI").decode("latin1")) if routes else []
+    zones = area_zones(locations)[0] if routes else None
+    recs.extend(trial_rows(model["races"], routes, locations, extra_sections, gv))
     route_rows, attack_slots = route_save_rows(routes, model["races"], extra_sections, zones)
     recs.extend(route_rows)
     recs.extend(bonus_rows(extra_sections, car_sections))

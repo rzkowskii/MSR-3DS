@@ -1,6 +1,7 @@
 #include "menus_pack.h"
 #include "eventrules.h"
 
+#include <errno.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,10 +9,42 @@
 static void reset(MenusPack *p)
 {
 	free(p->buf);
+	free(p->mapData);
 	memset(p, 0, sizeof *p);
 }
 
 void menusPackFree(MenusPack *pack) { reset(pack); }
+
+bool menusPackMapsOwned(MenusPack *pack, uint8_t *data, size_t size)
+{
+	static const char magic[] = "MSRMAP1\n";
+	MenusMap maps[MENUS_MAX_CIRCUITS] = {0};
+	const size_t begin = sizeof magic - 1;
+	if (!pack || !data || size < begin || size > MENUS_MAP_BYTES || memcmp(data, magic, begin) ||
+	    pack->circuitCount < 1 || pack->circuitCount > MENUS_MAX_CIRCUITS) goto bad;
+	size_t at = begin;
+	for (int i = 0; i < pack->circuitCount; i++) {
+		const char *id = pack->circuits[i].circuit;
+		if (!id || !*id) goto bad;
+		const size_t len = strlen(id) + 1;
+		if (len > 16 || size - at < len + 3 || memcmp(data + at, id, len)) goto bad;
+		at += len;
+		const unsigned metres = data[at] | ((unsigned)data[at + 1] << 8);
+		const unsigned n = data[at + 2];
+		at += 3;
+		if (!metres || n < 2 || n > MENUS_MAP_POINTS || size - at < n * 2) goto bad;
+		maps[i] = (MenusMap){data + at, (uint16_t)metres, (uint8_t)n};
+		at += n * 2;
+	}
+	if (at != size) goto bad;
+	free(pack->mapData);
+	pack->mapData = data;
+	memcpy(pack->maps, maps, sizeof maps);
+	return true;
+bad:
+	free(data);
+	return false;
+}
 
 /* Split `line` at TABs in place. Returns the field count (at most `max`). */
 static int splitTabs(char *line, char **field, int max)
@@ -32,9 +65,68 @@ static bool toInt(const char *s, long lo, long hi, int *out)
 {
 	char *end;
 	if (!*s) return false;
+	errno = 0;
 	long v = strtol(s, &end, 10);
-	if (*end || v < lo || v > hi) return false;
+	if (errno == ERANGE || *end || v < lo || v > hi) return false;
 	*out = (int)v;
+	return true;
+}
+
+/* E24. The optional file lists the public demos in D-row order. Require
+ * matching names, car rows and installed paints before accepting any grid. */
+static int gridLine(char **at, const char *end, char **fields)
+{
+	char *s = *at;
+	char *nl = memchr(s, '\n', (size_t)(end - s));
+	if (!nl) return -1;
+	*nl = 0;
+	*at = nl + 1;
+	return splitTabs(s, fields, 8);
+}
+
+static bool hasPaint(const MenusPack *pack, const char *car, int paint)
+{
+	for (int i = 0; i < pack->vehicleCount; i++) {
+		const MenusVehicle *v = &pack->vehicles[i];
+		int slot;
+		if (v->sharedCircuit && !strcmp(v->carId, car) &&
+		    toInt(v->paintSlot, 0, CAR_COLOURS_MAX - 1, &slot) && slot == paint) return true;
+	}
+	return false;
+}
+
+bool menusPackDemoGrids(MenusPack *pack, char *data, size_t size)
+{
+	if (!pack || !data || !size || size > MENUS_DEMO_BYTES) return false;
+	for (size_t j = 0; j < size; j++)
+		if ((unsigned char)data[j] < 32 && data[j] != '\t' && data[j] != '\n') return false;
+	MenusDemoGrid grids[MENUS_MAX_DEMOS] = {0};
+	char *at = data, *end = data + size, *f[8];
+	if (gridLine(&at, end, f) != 1 || strcmp(f[0], "MSRDEMO1")) return false;
+	int count = 0;
+	for (int i = 0; i < pack->demoCount; i++) {
+		const MenusDemo *d = &pack->demos[i];
+		if (!strncmp(d->name, "TESTING", 7)) continue;
+		MenusDemoGrid *g = &grids[i];
+		int index, timeout;
+		if (gridLine(&at, end, f) != 8 || strcmp(f[0], "D") || !toInt(f[1], i, i, &index) ||
+		    strcmp(f[2], d->name) || strcmp(f[3], d->circuit) ||
+		    !toInt(f[4], d->timeoutSec, d->timeoutSec, &timeout) ||
+		    !toInt(f[7], 1, MENUS_DEMO_CARS, &g->count) || !toInt(f[5], -1, g->count - 1, &g->viewedCar) ||
+		    !toInt(f[6], 0, 1, &g->multiplayer)) return false;
+		for (int j = 0; j < g->count; j++) {
+			if (gridLine(&at, end, f) != 5 || strcmp(f[0], "C") ||
+			    !toInt(f[1], 0, pack->carCount - 1, &g->car[j]) || strcmp(f[2], pack->cars[g->car[j]].ident) ||
+			    !toInt(f[3], 0, CAR_COLOURS_MAX - 1, &g->paint[j]) || !hasPaint(pack, f[2], g->paint[j]) ||
+			    !*f[4] || strlen(f[4]) >= sizeof g->plate[j]) return false;
+			memcpy(g->plate[j], f[4], strlen(f[4]) + 1);
+		}
+		count++;
+	}
+	int total;
+	if (!count || gridLine(&at, end, f) != 2 || strcmp(f[0], "END") ||
+	    !toInt(f[1], count, count, &total) || at != end) return false;
+	memcpy(pack->demoGrids, grids, sizeof grids);
 	return true;
 }
 
@@ -104,7 +196,7 @@ static bool parseRow(MenusPack *p, char **f, int n)
 			return false;
 		c.name = f[5];
 		p->chapters[p->chapterCount++] = c;
-	} else if (!strcmp(t, "E") && (n == 8 || n == 9)) {
+	} else if (!strcmp(t, "E") && n >= 8 && n <= 10) {
 		MenusEvent e;
 		memset(&e, 0, sizeof e);
 		int tms;
@@ -127,7 +219,13 @@ static bool parseRow(MenusPack *p, char **f, int n)
 			*comma = '\0';
 			c = comma + 1;
 		}
-		if (n == 9) {
+		if (n == 10) {
+			int scanned;
+			if (tms != -1 || !toInt(f[9], 1, 0x7fffffff, &scanned)) return false;
+			e.timeMs = scanned;
+			e.scannedTime = true;
+		}
+		if (n >= 9) {
 			char *laps = f[8];
 			if (!e.circuitCount) return false;
 			for (int i = 0; i < e.circuitCount; i++) {
@@ -213,6 +311,63 @@ static bool parseRow(MenusPack *p, char **f, int n)
 		p->demos[p->demoCount++] = (MenusDemo){f[1], f[2], timeout};
 	} else {
 		return false;
+	}
+	return true;
+}
+
+/* G11. Older packs omit the offline menu. Route numbers count all entries in the area,
+ * including uninstalled ones (0x8c013350 and 0x8c013494). */
+static bool trialCatalog(MenusPack *p)
+{
+	const char *names = menusVar(p, "TrialAreas", NULL);
+	if (!names) return true;
+	if (!p->routeCount) return false;
+	p->trialRoot = (MenusVehicle){.carId = menusVar(p, "PackedCarId", NULL),
+	    .paintSlot = menusVar(p, "PackedPaintSlot", NULL), .renderModel = menusVar(p, "PackedRenderModel", NULL)};
+	memset(p->trialArea, 0xff, sizeof p->trialArea);
+	for (;;) {
+		size_t len = strcspn(names, ",");
+		if (!len || len > 15 || len != strspn(names, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") || p->trialAreaCount >= 16)
+			return false;
+		int next = 0;
+		for (int i = 0; i < p->routeCount; i++) {
+			const char *id = p->routes[i].circuit;
+			if (strncmp(id, names, len) || id[len] != ' ') continue;
+			if (p->trialArea[i] != 0xff || next > 255) return false;
+			p->trialArea[i] = (uint8_t)p->trialAreaCount;
+			p->trialRoute[i] = (uint8_t)next++;
+		}
+		if (!next) return false;
+		p->trialAreaCount++;
+		if (!names[len]) break;
+		names += len + 1;
+	}
+	for (int i = 0; i < p->routeCount; i++) if (p->trialArea[i] == 0xff) return false;
+	for (int i = 0; i < MENUS_SPEED_EVENTS; i++) {
+		char key[] = "SpeedEvent0";
+		key[sizeof key - 2] += i;
+		int race = menusVarInt(p, key, -1);
+		if (race < 0 || race >= p->eventCount) return false;
+		const MenusEvent *e = &p->events[race];
+		if (e->chapter != -1 || e->mode != EVENT_TIME_ATTACK || e->circuitCount != 1 || e->laps) return false;
+		for (int j = 0; j < i; j++) if (p->speedEvent[j].race == race) return false;
+		p->speedEvent[i].race = race;
+		int split = 0;
+		for (int j = 0; j < race; j++) if (p->events[j].mode == EVENT_TIME_ATTACK) split++;
+		if (split >= MENUS_MAX_CIRCUITS) return false;
+		p->speedEvent[i].split = split;
+	}
+	for (int i = 0; i < MENUS_SPEED_CARS; i++) {
+		const char *id = menusVar(p, i ? "DreamOnCar2" : "DreamOnCar1", NULL);
+		const char *paint = menusVar(p, i ? "DreamOnCarColour2" : "DreamOnCarColour1", NULL);
+		const char *plate = menusVar(p, i ? "DreamOnNumberplate2" : "DreamOnNumberplate1", NULL);
+		if (!id || !paint || !*paint || !plate || !*plate || strlen(plate) > 8) return false;
+		int car = 0;
+		while (car < p->carCount && strcmp(id, p->cars[car].ident)) car++;
+		if (car == p->carCount) return false;
+		p->speedCar[i].car = car;
+		p->speedCar[i].paint = paint;
+		p->speedCar[i].plate = plate;
 	}
 	return true;
 }
@@ -319,6 +474,7 @@ bool menusPackParseOwned(MenusPack *pack, char *data, size_t size)
 		const MenusChapter *chapter = &pack->chapters[index];
 		if (race < chapter->firstRace || race >= chapter->firstRace + chapter->raceCount) goto bad;
 	}
+	if (!trialCatalog(pack)) goto bad;
 	return true;
 bad:
 	reset(pack);
@@ -436,7 +592,7 @@ uint64_t menusPackCatalogId(const MenusPack *pack)
 		id = catalogWord(id, event->hasThreshold);
 		if (event->hasThreshold) id = catalogFloat(id, event->threshold);
 		id = catalogWord(id, (uint32_t)event->catalogLaps);
-		id = catalogWord(id, (uint32_t)event->timeMs);
+		id = catalogWord(id, (uint32_t)(event->scannedTime ? -1 : event->timeMs));
 		id = catalogWord(id, (uint32_t)event->circuitCount);
 		for (int circuit = 0; circuit < event->circuitCount; ++circuit) {
 			const char *name = event->circuits[circuit];

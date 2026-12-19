@@ -191,6 +191,189 @@ static void timeText(char *out, size_t n, int32_t ms)
 	else snprintf(out, n, "%d:%02d.%03d", (int)(ms / 60000), (int)(ms / 1000 % 60), (int)(ms % 1000));
 }
 
+static void previewCourse(const MenusFlow *f, MenusEventPreview *p, const MenusCircuit *course)
+{
+	const int index = (int)(course - f->pack->circuits);
+	p->map = f->pack->maps[index];
+	if (!p->map.metres) return;
+	const bool metric = f->settings.metric;
+	snprintf(p->distance, sizeof p->distance, "%.2f %s", p->map.metres / (metric ? 1000.0 : 1609.344),
+	         metric ? "km" : "mi");
+}
+
+static bool areaPreview(const MenusFlow *f, MenusEventPreview *p)
+{
+	const int area = f->cursor;
+	if (area < 0 || area >= f->areaCount || area >= MENUS_MAX_AREAS) return false;
+	const bool attack = f->source == MENUS_SRC_TIMEATTACK;
+	const int count = f->areaOpen[area], index = f->areaPreview[area];
+	const char *name = menusAreaName(f, area);
+	if (attack && !count) {
+		snprintf(p->event, sizeof p->event, "TIME ATTACK");
+		snprintf(p->course, sizeof p->course, "%s", name);
+		snprintf(p->details, sizeof p->details, "Try Quick Race from Home");
+		snprintf(p->goal, sizeof p->goal, "CIRCUITS");
+		snprintf(p->value, sizeof p->value, "Locked");
+		return true;
+	}
+	if (count <= 0 || index < 0 || index >= f->pack->circuitCount) return false;
+	const MenusCircuit *c = &f->pack->circuits[index];
+	previewCourse(f, p, c);
+	snprintf(p->event, sizeof p->event, "%s    %s", attack ? "TIME ATTACK" : "QUICK RACE", name);
+	snprintf(p->course, sizeof p->course, "%s", c->name && *c->name ? c->name : c->circuit);
+	snprintf(p->details, sizeof p->details, "%s", c->circuit);
+	snprintf(p->goal, sizeof p->goal, "%s", attack ? "OPEN" : "CIRCUITS");
+	snprintf(p->value, sizeof p->value, "%d", count);
+	return true;
+}
+
+static bool setupPreview(const MenusFlow *f, MenusEventPreview *p)
+{
+	const int index = f->selectedCircuit;
+	if (f->source != MENUS_SRC_QUICK || index < 0 || index >= f->pack->circuitCount) return false;
+	const MenusCircuit *c = &f->pack->circuits[index];
+	const int opponents = menusQuickOppCount(f);
+	char hour[12];
+	mrTimeOfDayName(f->quickTimeOfDay, hour, sizeof hour);
+	previewCourse(f, p, c);
+	snprintf(p->event, sizeof p->event, "QUICK RACE    %s", c->circuit);
+	snprintf(p->course, sizeof p->course, "%s", c->name && *c->name ? c->name : c->circuit);
+	snprintf(p->details, sizeof p->details, "%s    %s", hour, mrWeatherName(f->quickWeather));
+	snprintf(p->goal, sizeof p->goal, "%s", f->quickLaps == 1 ? "LAP" : "LAPS");
+	snprintf(p->value, sizeof p->value, "%d", f->quickLaps);
+	if (opponents == 1 && f->quickHandicapSec)
+		snprintf(p->record, sizeof p->record, "1 rival    Head start %+d s", f->quickHandicapSec);
+	else if (opponents)
+		snprintf(p->record, sizeof p->record, "%d %s", opponents, opponents == 1 ? "rival" : "rivals");
+	else snprintf(p->record, sizeof p->record, "Solo");
+	return true;
+}
+
+static bool circuitPreview(const MenusFlow *f, MenusEventPreview *p)
+{
+	if (f->cursor < 0 || f->cursor >= f->circuitCount || f->cursor >= MENUS_MAX_CIRCUITS) return false;
+	const int index = f->circuitList[f->cursor];
+	if (index < 0 || index >= f->pack->circuitCount) return false;
+	const MenusCircuit *c = &f->pack->circuits[index];
+	const bool attack = f->source == MENUS_SRC_TIMEATTACK;
+	previewCourse(f, p, c);
+	snprintf(p->event, sizeof p->event, "%02d / %02d    %s", f->cursor + 1, f->circuitCount,
+	         attack ? "TIME ATTACK" : "QUICK RACE");
+	snprintf(p->course, sizeof p->course, "%s", c->name && *c->name ? c->name : c->circuit);
+	snprintf(p->details, sizeof p->details, "%s", c->circuit);
+	if (attack) {
+		const int32_t best = f->timeAttackBestMs[index];
+		if (best > 0 && best < MENUS_NO_TIME) {
+			snprintf(p->goal, sizeof p->goal, "%s", best == f->timeAttackSavedMs[index] ? "SAVED BEST" : "SESSION BEST");
+			timeText(p->value, sizeof p->value, best);
+		} else {
+			snprintf(p->goal, sizeof p->goal, "BEST LAP");
+			snprintf(p->value, sizeof p->value, "No time");
+		}
+		if (f->timeAttackRecordMs[index] > 0 && f->timeAttackRecordMs[index] < MENUS_NO_TIME) {
+			char time[16];
+			timeText(time, sizeof time, f->timeAttackRecordMs[index]);
+			snprintf(p->record, sizeof p->record, "Record  %s", time);
+		}
+	} else {
+		snprintf(p->goal, sizeof p->goal, "%s", f->quickLaps == 1 ? "LAP" : "LAPS");
+		snprintf(p->value, sizeof p->value, "%d", f->quickLaps);
+	}
+	return true;
+}
+
+static bool trialPreview(const MenusFlow *f, MenusEventPreview *p)
+{
+	const MenusPack *pack = f->pack;
+	const MenusTrials *t = &f->trials;
+	const MenusCircuit *course;
+	const char *id;
+	int32_t best;
+	if (f->state == MENUS_SPEED_CITY) {
+		if ((unsigned)f->cursor >= MENUS_SPEED_EVENTS) return false;
+		int race = pack->speedEvent[f->cursor].race;
+		course = menusFindCircuit(pack, pack->events[race].circuits[0]);
+		if (!course) return false;
+		id = pack->cars[pack->speedCar[t->speedCar].car].ident;
+		const MenusSpeedRecord *r = &t->speed[f->cursor];
+		best = r->best;
+		snprintf(p->event, sizeof p->event, "SPEED CHALLENGE");
+		snprintf(p->details, sizeof p->details, "%s    %s", course->circuit, id);
+		if (r->record) {
+			char time[16];
+			timeText(time, sizeof time, r->record);
+			snprintf(p->record, sizeof p->record, "Record  %s  %.12s", time, r->driver);
+		}
+	} else {
+		bool create = f->state == MENUS_TRIAL_CREATE;
+		if (!create && (!t->preview.vehicle || f->cursor >= t->count)) return false;
+		int i = create ? t->circuit : t->preview.circuit;
+		if (i < 0 || i >= pack->circuitCount) return false;
+		int car = create && (unsigned)t->slot < SAVES_GARAGE_SLOTS ?
+		          f->profile.garageCar[t->slot] : t->preview.car.carIdent;
+		if (car < 0 || car >= pack->carCount) return false;
+		id = pack->cars[car].ident;
+		course = &pack->circuits[i];
+		best = f->timeAttackSavedMs[i];
+		snprintf(p->event, sizeof p->event, "TIME TRIAL    %.3s", create ? t->name : t->files[f->cursor]);
+		snprintf(p->details, sizeof p->details, "%s    %s", id, mrWeatherName(create ? t->weather : t->preview.weather));
+	}
+	previewCourse(f, p, course);
+	snprintf(p->course, sizeof p->course, "%s", course->name && *course->name ? course->name : course->circuit);
+	snprintf(p->goal, sizeof p->goal, "YOUR BEST");
+	timeText(p->value, sizeof p->value, best > 0 ? best : -1);
+	return true;
+}
+
+bool menusViewEventPreview(const MenusFlow *f, MenusEventPreview *p)
+{
+	if (!p || !f || !f->pack) return false;
+	memset(p, 0, sizeof *p);
+	if (f->state == MENUS_TRIAL_CREATE || f->state == MENUS_TRIAL_SELECT || f->state == MENUS_SPEED_CITY)
+		return trialPreview(f, p);
+	if (f->state == MENUS_CITY) return areaPreview(f, p);
+	if (f->state == MENUS_PRERACE) return setupPreview(f, p);
+	if (f->state == MENUS_CIRCUITS) return circuitPreview(f, p);
+	if (f->state != MENUS_EVENTS || f->cursor < 0 || f->cursor >= f->eventCount)
+		return false;
+	const int race = f->eventList[f->cursor];
+	if (race < 0 || race >= f->pack->eventCount) return false;
+	const MenusEvent *e = &f->pack->events[race];
+	if (e->circuitCount < 1 || !e->circuits[0]) return false;
+	const char *id = e->circuits[0];
+	const MenusCircuit *course = menusFindCircuit(f->pack, id);
+	if (course) previewCourse(f, p, course);
+	const char *name = course && course->name && *course->name ? course->name : id;
+	snprintf(p->event, sizeof p->event, "%02d / %02d    %s", f->cursor + 1, f->eventCount, menusModeName(f->pack, e->mode));
+	snprintf(p->course, sizeof p->course, "%s", name);
+	if (e->circuitCount > 1) snprintf(p->details, sizeof p->details, "First  %s    %d circuits", id, e->circuitCount);
+	else if (e->laps > 0) snprintf(p->details, sizeof p->details, "%s    %d %s", id, e->laps, e->laps == 1 ? "lap" : "laps");
+	else snprintf(p->details, sizeof p->details, "%s", id);
+
+	const MenusEventTimes t = menusEventTimes(f, race);
+	if (t.timedRunLimitMs > 0 || t.hotlapTargetMs > 0) {
+		const bool timed = t.timedRunLimitMs > 0;
+		snprintf(p->goal, sizeof p->goal, "%s", timed ? "TIME LIMIT" : "TARGET");
+		timeText(p->value, sizeof p->value, timed ? t.timedRunLimitMs : t.hotlapTargetMs);
+	} else if (e->hasRules && e->opponents > 0) {
+		snprintf(p->goal, sizeof p->goal, "%s", e->opponents == 1 ? "OPPONENT" : "OPPONENTS");
+		snprintf(p->value, sizeof p->value, "%u", (unsigned)e->opponents);
+	} else {
+		snprintf(p->goal, sizeof p->goal, "CHAPTER");
+		snprintf(p->value, sizeof p->value, "%d", f->chapter + 1);
+	}
+	const int32_t lap = f->profile.bestMs[race];
+	const int32_t best = lap > 0 && lap < MENUS_NO_TIME ? lap : f->profile.savedHotlapMs[race];
+	if (best > 0 && best < MENUS_NO_TIME) {
+		char time[16];
+		timeText(time, sizeof time, best);
+		snprintf(p->record, sizeof p->record, "Best  %s", time);
+	} else if (f->profile.recordScoreKnown[race])
+		snprintf(p->record, sizeof p->record, "%.0f Kudos", f->profile.raceKudos[race]);
+	else snprintf(p->record, sizeof p->record, "No record");
+	return true;
+}
+
 static void putRaceTimes(Ctx *c, const MenusRaceResult *r)
 {
 	char total[16], best[16];
@@ -218,6 +401,13 @@ static int windowStart(int cursor, int count, int rows)
 
 static void putTimeAttackBest(Ctx *c, const MenusFlow *f)
 {
+	if (f->launch.trialKind == MENUS_TRIAL_SPEED) {
+		const MenusSpeedRecord *row = &f->trials.speed[f->launch.speedCity];
+		char time[16];
+		timeText(time, sizeof time, row->best ? row->best : -1);
+		put(c, " Speed Challenge  %s", time);
+		return;
+	}
 	int circuit = f->selectedCircuit;
 	if (!f->pack || circuit < 0 || circuit >= f->pack->circuitCount) return;
 	int32_t best = f->timeAttackBestMs[circuit];
@@ -457,7 +647,9 @@ int menusViewRenderWithProbe(const MenusFlow *f, MenusViewLines out, MenusPackPr
 		if (f->profile.garageSlot == -1 &&
 		    (f->cursor == MENUS_HOME_STREET || f->cursor == MENUS_HOME_TIMEATTACK || f->cursor == MENUS_HOME_QUICK))
 			h = HELP_NEED_CAR;
-		putHelpRecord(&c, p, h, 8);
+		if (f->cursor == MENUS_HOME_INTERNET && menusHomeEnabled(f, MENUS_HOME_INTERNET))
+			put(&c, " Speed Challenge and local time trials");
+		else putHelpRecord(&c, p, h, 8);
 		if (!p) put(&c, "frontend.msrfe missing");
 		break;
 	}
@@ -506,6 +698,12 @@ int menusViewRenderWithProbe(const MenusFlow *f, MenusViewLines out, MenusPackPr
 		break;
 	}
 	case MENUS_CAR_OPTIONS: {
+		if (f->tintRow) {
+			const CaoRow *row = &f->carRows[f->tintRow - 1];
+			put(&c, "%s", row->label);
+			for (int i = 0; i < row->choiceCount; i++) item(&c, f, i, true, "%s", row->choices[i].label);
+			break;
+		}
 		put(&c, "Car options: %s", f->pack && f->carChallengeCar >= 0 && f->carChallengeCar < f->pack->carCount ?
 		    f->pack->cars[f->carChallengeCar].ident : "");
 		for (int i = 0; i < f->carRowCount; i++) {
@@ -564,20 +762,99 @@ int menusViewRenderWithProbe(const MenusFlow *f, MenusViewLines out, MenusPackPr
 					else if (menusOpponentsBlocker(f, e->index)) status = "UNAVAILABLE";
 				}
 			}
-			item(&c, f, i, open, "%-9.9s %-13.13s%5.0f %s", menusModeName(p, e->mode),
-			     e->circuitCount ? e->circuits[0] : "", e->hasThreshold ? e->threshold : 0.0f, status);
+			/* The tab marks a separate right-aligned cell on the touch screen.
+			 * Keep the entire circuit ID. WESTMINSTER 29 alone needs 14 columns. */
+			const char *id = e->circuitCount ? e->circuits[0] : "";
+			if (!open && e->hasThreshold)
+				item(&c, f, i, false, "%-9s %s\tLOCKED %.0f", menusModeName(p, e->mode), id, e->threshold);
+			else
+				item(&c, f, i, open, "%-9s %s\t%s", menusModeName(p, e->mode), id, status);
 		}
 		if (blockedCircuit) showBlockedCircuit(&c, f, blockedCircuit, reason);
 		else if (reason) putWrapped(&c, "! ", reason, 2);
 		break;
 	}
+	case MENUS_INTERNET:
+		put(&c, "Internet");
+		put(&c, "Offline events");
+		item(&c, f, INTERNET_TRIALS, true, "Time Trials");
+		item(&c, f, INTERNET_SPEED, true, "Speed Challenge");
+		item(&c, f, INTERNET_CREATE, f->profile.ownedCount > 0 && f->saveEnabled, "Create Time Trial");
+		item(&c, f, INTERNET_BROWSER, false, "Launch Browser");
+		item(&c, f, INTERNET_BACK, true, "Back");
+		if (f->cursor == INTERNET_SPEED) put(&c, " Choose a loan car and set a best lap");
+		else if (f->cursor == INTERNET_TRIALS) put(&c, " Load a saved challenge from this SD");
+		else if (f->cursor == INTERNET_CREATE && !f->profile.ownedCount) put(&c, " Win a car in Your Garage first");
+		break;
+	case MENUS_SPEED_CAR:
+		put(&c, "Speed Challenge");
+		put(&c, "Choose a loan car");
+		for (int i = 0; i < MENUS_SPEED_CARS; i++)
+			item(&c, f, i, true, "%s\t%s", p->cars[p->speedCar[i].car].ident, p->speedCar[i].paint);
+		item(&c, f, MENUS_SPEED_CARS, true, "Back");
+		put(&c, " No garage mileage or Kudos");
+		break;
+	case MENUS_SPEED_CITY:
+		put(&c, "Speed Challenge");
+		put(&c, "%s    Your best", p->cars[p->speedCar[f->trials.speedCar].car].ident);
+		for (int i = 0; i < MENUS_SPEED_EVENTS; i++) {
+			int race = p->speedEvent[i].race;
+			const char *id = p->events[race].circuits[0];
+			const MenusCircuit *course = menusFindCircuit(p, id);
+			char time[16];
+			int32_t best = f->trials.speed[i].best;
+			timeText(time, sizeof time, best ? best : -1);
+			item(&c, f, i, course != NULL, "%s\t%s", id, time);
+		}
+		item(&c, f, MENUS_SPEED_EVENTS, true, "Back");
+		break;
+	case MENUS_TRIAL_SELECT: {
+		const MenusTrials *t = &f->trials;
+		put(&c, "Select Time Trial");
+		int first = windowStart(f->cursor, t->count + 1, 12);
+		if (!t->count) put(&c, "No trials saved yet");
+		for (int i = first; i < first + 12 && i <= t->count; i++) {
+			if (i == t->count) item(&c, f, i, true, "Back");
+			else item(&c, f, i, true, "Trial %s", t->files[i]);
+		}
+		if (t->truncated) put(&c, " First %d trials shown", MENUS_TRIAL_MAX);
+		if (f->cursor < t->count && !t->preview.vehicle) put(&c, " Trial unavailable");
+		break;
+	}
+	case MENUS_TRIAL_CREATE: {
+		const MenusTrials *t = &f->trials;
+		int idx = (unsigned)t->slot < SAVES_GARAGE_SLOTS ? f->profile.garageCar[t->slot] : -1;
+		put(&c, "Create Time Trial");
+		item(&c, f, TRIAL_CIRCUIT, true, "Circuit\t%s", t->circuit >= 0 ? p->circuits[t->circuit].circuit : "Select");
+		item(&c, f, TRIAL_WEATHER, true, "Weather\t%s", mrWeatherName(t->weather));
+		item(&c, f, TRIAL_CAR, true, "Change car\t%s", idx >= 0 && idx < p->carCount ? p->cars[idx].ident : "None");
+		item(&c, f, TRIAL_NAME, true, "Trial name\t%s", t->name);
+		item(&c, f, TRIAL_SAVE, t->circuit >= 0, "Save Trial");
+		item(&c, f, TRIAL_BACK, true, "Back");
+		if (f->cursor == TRIAL_NAME) {
+			put(&c, " L/R letter %d   Left/Right edit", t->letter + 1);
+			put(&c, " A picks the next free name");
+		}
+		break;
+	}
 	case MENUS_CITY:
 		put(&c, "%s", L(f, "EVENT_WHERE", "Where?"));
 		put(&c, "%s", L(f, "EVENT_CITY", "Areas"));
-		for (int i = 0; i < f->areaCount; i++) item(&c, f, i, true, "%s", f->areaNames[i]);
+		for (int i = 0; i < f->areaCount; i++) {
+			if (f->source != MENUS_SRC_TIMEATTACK) item(&c, f, i, true, "%s", f->areaNames[i]);
+			else if (f->areaOpen[i]) item(&c, f, i, true, "%s   %d open", f->areaNames[i], f->areaOpen[i]);
+			else item(&c, f, i, true, "%s   Locked", f->areaNames[i]);
+		}
 		break;
 	case MENUS_CIRCUITS: {
 		put(&c, "%s: %s", L(f, "EVENT_CIRCUITS", "Circuits"), menusAreaName(f, f->area));
+		if (!f->circuitCount && f->source == MENUS_SRC_TIMEATTACK) {
+			int next = menusNextOpenArea(f);
+			put(&c, "No circuits unlocked here yet.");
+			if (next >= 0) item(&c, f, 0, true, "Show %s", menusAreaName(f, next));
+			else put(&c, "Try Quick Race from Home.");
+			break;
+		}
 		const MenusCircuit *selected = NULL;
 		MenusPackStatus selectedStatus = MENUS_PACK_FOUND;
 		if (f->cursor >= 0 && f->cursor < f->circuitCount) {
@@ -823,7 +1100,7 @@ int menusViewRenderWithProbe(const MenusFlow *f, MenusViewLines out, MenusPackPr
 		put(&c, "%s", L(f, "HOME_OPTIONS", "Options"));
 		for (int i = 0; i < MENUS_OPT_COUNT; i++) {
 			int cheats[MENUS_MAX_CHEATS];
-			bool available = i != MENUS_OPT_RADIO && (i != MENUS_OPT_CHEATS || menusCheatList(f, cheats)) &&
+			bool available = (i != MENUS_OPT_RADIO || f->stereoAvailable) && (i != MENUS_OPT_CHEATS || menusCheatList(f, cheats)) &&
 			                 (i != MENUS_OPT_DEMOS || (p && p->demoCount));
 			const char *label = i == MENUS_OPT_DEMOS ? "Demo previews" : L(f, ids[i], fb[i]);
 			item(&c, f, i, available, "%s", label);

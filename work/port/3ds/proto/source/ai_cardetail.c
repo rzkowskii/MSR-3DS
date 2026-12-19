@@ -49,6 +49,12 @@ void carDetailChoose(const float (*xz)[2], unsigned count, unsigned followed, co
     }
 }
 
+char carDetailDriverLetter(unsigned raceSlot, bool ghost)
+{
+    /* E124, 0x8c033968 and 0x8c0369e8. */
+    return ghost ? '\0' : (char)('A' + raceSlot % 6);
+}
+
 uint32_t carDetailPlateKey(const char *plate)
 {
     return assetFnv32(ASSET_FNV32_INIT, plate, strlen(plate));

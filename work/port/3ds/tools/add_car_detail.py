@@ -520,6 +520,32 @@ def car_folders(pack):
     return out
 
 
+def quick_car_folders(pack):
+    """Quick Race and Watch Demo use colour zero. The chosen roof varies with the hour, plates with the city.
+    See menus_flow.c (quickOppColour), quick_race.c (qrFindVehicleSlug) and ai_opponents.c (aiFieldLoadQuickRace).
+    """
+    for path in sorted(pack.glob("vehicles/*/*/vehicle_export.txt")):
+        identity = add_rosters.manifest_identity(path.read_text(encoding="utf-8"))
+        if not identity:
+            raise DetailError(f"{path}: no vehicle identity")
+        if identity[2] == 0:
+            where = path.parent.relative_to(pack).as_posix() + "/"
+            yield where, folder_region(pack, where)
+
+
+def detail_folders(pack):
+    """Relative folders ('' or ending in '/') of the pack that hold a detail/ : every vehicles/<slug>/<region>/ and every
+    scene root (the pack root, circuits/<c>/, circuits/<c>/night/) that has one (a quick race falls back to the scene
+    car, "@scene", when no vehicle folder matches)."""
+    found = set()
+    for pattern in ("vehicles/*/*/detail", "circuits/*/detail", "circuits/*/night/detail", "night/detail", "detail"):
+        for path in pack.glob(pattern):
+            if path.is_dir():
+                parent = path.parent.relative_to(pack).as_posix()
+                found.add("" if parent == "." else parent + "/")
+    return sorted(found)
+
+
 def folder_region(pack, where):
     """The registration plate region (uk, sf, jp) of a car folder: the folder's own name for vehicles/<slug>/<region>/,
     else the region of the scene's circuit."""
@@ -568,7 +594,19 @@ class Disc:
         return self.drivers[index]
 
     def player_driver(self):
-        return build_player_driver(self.driver_archive(0), self.hands, self.encoded)
+        # D41, E124 (0x8c033968). The six drivers share all five poses,
+        # the steering wheel, UVs and material mode. Only the suit varies.
+        # Keep the seat offset in each car's meshes, share the six textures.
+        base = self.driver_archive(0)
+        files = build_player_driver(base, self.hands, self.encoded)
+        _, mode = _driver_tex(base[3], self.encoded)
+        for index, letter in enumerate("BCDEF", 1):
+            geom = self.driver_archive(index)
+            blob, material = _driver_tex(geom[3], self.encoded)
+            if geom[:3] != base[:3] or geom[4] != base[4] or mode != material or blob[:20] != files["textures/driver_body.tex"][:20]:
+                raise DetailError(f"MALE{letter}.DRV cannot share the car's driver meshes")
+            files[f"textures/driver_{letter}.tex"] = blob
+        return files
 
     def atlas(self, region):
         if region not in self.atlases:
@@ -596,8 +634,9 @@ class Disc:
             mount = driver_mount(self.headers[name], lhd, rhd, region)
             driver = None
             if mount is not None:
-                variant = add_rosters.fnv(f"{ident}:{name}:{slot}".encode("ascii")) % 11
-                driver = (mount, self.driver_archive(variant))
+                # A is the neutral fallback for older readers. The grid slot
+                # selects the actual suit when the pack is loaded.
+                driver = (mount, self.driver_archive(0))
             return build_detail(levels, (ident, name, slot), colours[slot][1], region, plates,
                                 self.atlas(region), env.read_bytes() if env.is_file() else None,
                                 self.encoded, driver=driver)

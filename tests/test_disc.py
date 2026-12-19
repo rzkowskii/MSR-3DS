@@ -145,8 +145,11 @@ class ImageTests(unittest.TestCase):
         try:
             (self.root / "work").symlink_to(directory, target_is_directory=True)
             (self.root / "track.bin").symlink_to(image)
-        except OSError:
-            self.skipTest("symlinks are unavailable")
+            # Some compatibility layers report success without creating links.
+            (self.root / "work").lstat()
+            (self.root / "track.bin").lstat()
+        except OSError as exc:
+            self.skipTest(f"cannot create and inspect symbolic links here ({exc.errno})")
         with self.assertRaises(disc.DiscError):
             disc.extract(image, self.root)
         with self.assertRaises(disc.DiscError):

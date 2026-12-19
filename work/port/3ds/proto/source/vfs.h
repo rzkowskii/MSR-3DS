@@ -1,4 +1,4 @@
-/* Read-only virtual file layer for the pack archive (<pack root>/msr.vpak, format VPAK2; tools/vpak.py documents it).
+/* Read-only virtual file layer for the pack archive (<pack root>/msr.vpak, VPAK2 or VPAK3; tools/vpak.py documents it).
  *
  * The Makefile adds `-include vfs.h` to every 3DS build, so every fopen()/stat() in the game that names a path under
  * `<pack root>/circuits/` or `<pack root>/vehicles/` is served from the archive when it holds that entry, and from the
@@ -7,7 +7,8 @@
  *
  * Files are stored as chunks shared between circuits; a file is a short list of "runs" (consecutive chunks that are also
  * consecutive in the archive). Reads are mapped to runs and coalesced, so streaming a large file is one SD request per
- * run (or per stdio buffer), not one per chunk. Only the 16 KB fan-out table of the index is held in RAM. */
+ * run (or per stdio buffer), not one per chunk. The fan-out table uses 16 KiB.
+ * Each mount can also remember up to 2,048 recently used records and 64 short run lists. */
 #ifndef MSR_VFS_H
 #define MSR_VFS_H
 /* The system headers must be seen before the macros below, or the libc prototypes themselves would be rewritten.
@@ -38,6 +39,11 @@ typedef struct {
 	unsigned long long dataBytes; /* bytes those requests returned */
 	unsigned maxRead;       /* longest single data request, which is how long the archive lock is held at most */
 	unsigned runTableReads; /* run tables loaded for files that are split into several runs */
+	unsigned indexReads;    /* index bucket or record reads after mounting */
+	unsigned long long indexBytes; /* bytes requested for those reads */
+	unsigned archiveVersion; /* mounted format, 0 for a loose pack */
+	unsigned indexHits;     /* lookups served by a cached record or group */
+	unsigned runTableHits;  /* short run lists reused, still checked before opening */
 } VfsStats;
 
 typedef enum { VFS_UNKNOWN = 0, VFS_READY, VFS_ABSENT, VFS_BAD } VfsMountState;
@@ -62,7 +68,7 @@ void vfs_set_root(const char *root);
 void vfs_reset(void);
 void vfs_get_stats(VfsStats *out);
 VfsMountState vfs_mount_state(void);
-/* Number of runs of an open served file (0 when `file` is not served from the archive). Tests only. */
+/* Number of runs of an open served file (0 when `file` is not served from the archive). */
 unsigned vfs_file_runs(FILE *file);
 
 #ifdef __cplusplus

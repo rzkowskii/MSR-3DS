@@ -10,6 +10,7 @@ void controlsDefaultConfig(ControlsConfig *cfg)
     cfg->manual = false;
     cfg->layout = CTL_LAYOUT_DEFAULT;
     cfg->rampFrames = CTL_PEDAL_RAMP_FRAMES;
+    cfg->sampleVblanks = 1;
 }
 
 float controlsSteerFromPad(int rawX, const ControlsConfig *cfg)
@@ -76,8 +77,13 @@ void controlsUpdate(ControlsFrame *out, ControlsState *st, const ControlsConfig 
     const bool brakeFace = digitalBrake && (held & brakeKey) != 0;
     const bool accelTrigHeld = (held & ((digitalAccel ? 0u : accelKey) | CTL_KEY_ZR)) != 0;
     const bool brakeTrigHeld = (held & ((digitalBrake ? 0u : brakeKey) | CTL_KEY_ZL)) != 0;
-    st->accelTrig = trigStep(st->accelTrig, accelTrigHeld, cfg->rampFrames);
-    st->brakeTrig = trigStep(st->brakeTrig, brakeTrigHeld, cfg->rampFrames);
+    /* A frame can span two display refreshes. Take the same trigger steps
+     * as the 60 Hz path, capped at two even if rendering stalled. */
+    const unsigned ticks = cfg->sampleVblanks && cfg->sampleVblanks <= 6 ? cfg->sampleVblanks : 1;
+    for (unsigned t = 0; t < (ticks > 1 ? 2u : 1u); ++t) {
+        st->accelTrig = trigStep(st->accelTrig, accelTrigHeld, cfg->rampFrames);
+        st->brakeTrig = trigStep(st->brakeTrig, brakeTrigHeld, cfg->rampFrames);
+    }
     if ((brakeTrigHeld || brakeFace) && !accelTrigHeld && !accelFace) st->accelTrig = 0.0f;   /* braking cuts the throttle at once (accel would otherwise outrank the brake) */
     out->accel = accelFace ? 1.0f : (st->accelTrig > 0.0f ? sqrtf(st->accelTrig) : 0.0f);
     out->brake = brakeFace ? 1.0f : st->brakeTrig;
@@ -98,7 +104,7 @@ void controlsUpdate(ControlsFrame *out, ControlsState *st, const ControlsConfig 
     } else st->cameraStickLatch = 0;
     out->pause = (down & CTL_KEY_START) != 0;
     if (held & CTL_KEY_SELECT) {
-        if (st->selectFrames < 0xffffu) st->selectFrames++;
+        if (st->selectFrames < CTL_SELECT_HOLD_FRAMES) st->selectFrames += ticks;
         if (st->selectFrames >= CTL_SELECT_HOLD_FRAMES && !st->selectLong) { st->selectLong = true; out->debugToggle = true; }
     } else {
         if (st->selectFrames && !st->selectLong) out->pageToggle = true;

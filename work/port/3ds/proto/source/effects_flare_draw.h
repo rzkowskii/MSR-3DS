@@ -11,6 +11,7 @@
 
 /* effects/car_lamps.bin + flare.tex (tools/car_lamps_pack.py). topRoot ends in '/'. */
 bool effectsFlareLoad(const char *topRoot, const char *vehicleId);
+void effectsFlarePlaceVram(void);
 void effectsFlareUnload(void);
 void effectsFlareReset(void);
 /* Resolves an opponent slot's lamp coordinates from the loaded car_lamps.bin image (no file I/O). */

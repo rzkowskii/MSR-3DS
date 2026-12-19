@@ -49,6 +49,8 @@ const char *carDetailParse(CarDetail *out, const void *data, size_t size);
  * driverWheel, playerDriver, and looks up CARS.INI LHD/RHD flags for ident (default true/true if absent). */
 const char *carDetailPlayerDriverParse(CarDetail *out, const char *ident, bool *lhd, bool *rhd,
                                        const void *data, size_t size);
+/* D41. The human occupies race slot zero. A ghost never shows a driver. */
+char carDetailDriverLetter(unsigned raceSlot, bool ghost);
 /* The name of a registration's textures, plates/<this>_f.tex and _r.tex: FNV-1a of the roster's plate string. */
 uint32_t carDetailPlateKey(const char *plate);
 #endif

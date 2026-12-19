@@ -76,6 +76,9 @@ bool audioPlayerRelease(void);
 int audioPlayerDrainSfx(unsigned maxMs);
 /* Call once per frame to submit ready music buffers and advance the NULL sink clock. */
 void audioPlayerUpdate(void);
+/* Between save steps, submit ready music only. No reader waits, file
+ * operations, bank completions, frame progression or mixer updates. */
+void audioPlayerRefillMusic(void);
 /* Player-visible reason sound cannot play (NDSP failed to start, e.g. "No sound: /3ds/dspfirm.cdc missing - run DSP1
  * once"), or NULL. Never blocks: the game keeps running on the silent NULL sink. */
 const char *audioPlayerNotice(void);

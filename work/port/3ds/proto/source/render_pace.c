@@ -10,13 +10,34 @@ void paceInit(RenderPace *p, PaceMode mode)
 bool paceSample(RenderPace *p, float costMs)
 {
 	if (p->mode != PACE_AUTO) return false;
-	if (!(costMs >= 0.0f) || costMs > PACE_GAP_MS) {
-		p->good = 0;
+	if (!(costMs > 0.0f) || costMs > PACE_GAP_MS) {
+		p->good = p->light = 0;
+		p->windowMs = 0.0f;
 		return false;
 	}
 	if (p->interval == 2u) {
-		p->good = costMs <= PACE_UP_MS ? p->good + 1u : 0u;
-		if (p->good < p->need) return false;
+		/* An occasional dashboard refresh can take more than the mean budget
+		 * without missing a vblank. Require headroom in EVERY window, so a
+		 * cheap flyby cannot mask a heavy grid at the end of the sample. */
+		p->windowMs += costMs;
+		if (costMs > PACE_DOWN_MS) {
+			p->good = p->light = 0;
+			p->windowMs = 0.0f;
+			return false;
+		}
+		/* Only the first promotion may use the shorter sample. Wait through
+		 * at least six dashboard refreshes. A single borderline frame
+		 * interrupts the shortcut without losing the full window. */
+		if (costMs <= PACE_FAST_MS && !p->ups) p->light++;
+		else p->light = 0;
+		if (p->light < PACE_FAST_FRAMES) {
+			if (++p->good % PACE_WINDOW) return false;
+			if (p->windowMs > PACE_UP_MS * PACE_WINDOW) p->good = 0;
+			p->windowMs = 0.0f;
+			if (p->good < p->need) return false;
+		}
+		p->windowMs = 0.0f;
+		p->light = 0;
 		p->interval = 1u;
 		p->good = p->miss = p->held = 0;
 		p->ups++;

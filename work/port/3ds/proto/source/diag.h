@@ -4,9 +4,12 @@
 #include <stdint.h>
 /* Hardware-test diagnostics, modelled on the Halo3DS/Halo2-3DS/AC3DS/Kingdom ports
  * (see work/port/3ds/qa/3ds-diagnostics-study.md). Everything lands under the pack folder on the SD card:
- *   msr.log (+ msr.previous.log), msr-fatal.log, msr-crash.txt, msr-stall.txt, msr-report-N.txt, msr.running.
+ *   msr.log (+ msr.previous.log and msr.2.log through msr.7.log), msr-fatal.log, msr-crash.txt, msr-stall.txt, msr-report-N.txt, msr.running.
  * A tester copies those files back; nothing here needs a debugger. */
 void diagInit(const char *root,const char *buildId);
+/* Inconsistent system counters are recorded as "unknown". */
+enum { DIAG_MEMORY_TEXT=16 };
+void diagAppFree(char out[DIAG_MEMORY_TEXT],bool withUnit);
 void diagLog(const char *fmt,...) __attribute__((format(printf,1,2)));
 /* Phase names must have static lifetime. diagPhase also writes a log line. */
 void diagPhase(const char *phase);
@@ -22,6 +25,8 @@ void diagBeginRaceLog(void);
 bool diagEndRaceLog(void);
 /* True when the stream is back on the main thread with no known log loss. */
 bool diagLogComplete(void);
+/* Main thread only. An open race writer with no known stream error. */
+bool diagRaceRecording(void);
 /* Optional guest marker for a host timing recorder. submittedFrames counts guest submissions. */
 void diagRaceWindow(const char *event,unsigned session,unsigned attempt,int raceIndex,unsigned submittedFrames,const char *reason);
 /* Signal completed work from loops that do not record race frame statistics. */
@@ -53,6 +58,9 @@ void diagSdBench(void);
 /* From render_frame.c when a frame is opened: the vblanks since the last one (the PERF histogram; 0: use the frame
  * time), and under a presentation lock its interval and the last frame's CPU or GPU time (render_pace.h). */
 void diagPace(unsigned vblanks,unsigned lock,float workMs);
+/* Pass attempt zero outside driving, -1 for unavailable prior GPU or command time.
+ * viewChanged starts a new timing window with this frame's submission. */
+void diagDriveFrame(unsigned frame,unsigned attempt,float priorGpuMs,float priorCommandMs,bool viewChanged);
 /* Record a refused C3D_FrameBegin after marking DIAG_STAGE_BEGIN_WAIT. */
 void diagFrameBeginFailed(void);
 void diagFrameEnd(unsigned frame,bool priorSample,float completedQueueMs,float completedCpuMs,float cmdBufUsage);

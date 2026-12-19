@@ -178,7 +178,7 @@ def main():
                     tmp = cache / ('.%d.%s' % (os.getpid(), cached.name))
                     shutil.copyfile(args.pack / name, tmp)
                     tmp_fmt = cache / ('.%d.%s' % (os.getpid(), cached.with_suffix('.fmt').name))
-                    tmp_fmt.write_text(formats[index] + '\n')
+                    tmp_fmt.write_text(formats[index] + '\n', encoding='utf-8', newline='\n')
                     os.replace(tmp_fmt, cached.with_suffix('.fmt'))
                     os.replace(tmp, cached)
         count = len(tris) * 3
@@ -190,7 +190,7 @@ def main():
         first += count
         merged.extend(tris)
     write_msh(args.pack / 'models/stjames_city.msh', merged, diagnostic_lighting=False, unindexed=True)
-    (args.pack / 'city_materials.txt').write_text('MSRM3\n' + ''.join(lines))
+    (args.pack / 'city_materials.txt').write_text('MSRM3\n' + ''.join(lines), encoding='utf-8', newline='\n')
     print('%d batches, %d textures, %d corners' % (len(lines), len(converted), first))
 
 

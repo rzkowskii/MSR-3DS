@@ -128,7 +128,7 @@ static int takeNode(Skid *skid, SkidCar *state, unsigned i, int16_t *taken)
 }
 
 /* The processed-car path of 0x8c03dcbc. */
-static int updateCar(Skid *skid, SkidCar *state, const uint8_t *record)
+static int updateCar(Skid *skid, SkidCar *state, const uint8_t *record, bool *changed)
 {
     float m[16], displacement[3];
     memcpy(m, record + CAR_MATRIX, sizeof m);
@@ -143,6 +143,7 @@ static int updateCar(Skid *skid, SkidCar *state, const uint8_t *record)
         sideVector(m, displacement, side);
         const float half[2] = {side[0] * 0.18f, side[2] * 0.18f};
         if (slip > 0.05f && surface != -1) {
+            *changed = true;  /* includes edits to the tail without moving the cursor */
             SkidNode *last = state->strip[i] >= 0 ? &skid->node[state->last[i]] : NULL;
             if (last && 0.5f > sqrtf(0.0f + last->d[0] * last->d[0] + last->d[1] * last->d[1] +
                                      last->d[2] * last->d[2])) {
@@ -192,8 +193,9 @@ static void copySlip(SkidCar *state, const uint8_t *record)
         state->prevSlip[i] = readFloat(record, WHEEL0 + WHEEL_STRIDE * i + WHEEL_SLIP);
 }
 
-void skidTick(Skid *skid, const uint8_t *const records[], unsigned count, float cameraX)
+bool skidTick(Skid *skid, const uint8_t *const records[], unsigned count, float cameraX)
 {
+    bool changed = false;
     if (count > SKID_CARS) count = SKID_CARS;
     for (unsigned c = 0; c < count; c++) {
         const uint8_t *record = records[c];
@@ -205,13 +207,14 @@ void skidTick(Skid *skid, const uint8_t *const records[], unsigned count, float 
         const float dx = readFloat(record, CAR_MATRIX + 0x30) - cameraX;
         const float squared = dx * dx;
         if (live || 80.0f * 80.0f > squared + squared + squared) {
-            if (!updateCar(skid, state, record)) break; /* SPRAY is a separate task: its copy still runs */
+            if (!updateCar(skid, state, record, &changed)) break; /* SPRAY is a separate task: its copy still runs */
         } else {
             rememberCar(state, record);
         }
     }
     for (unsigned c = 0; c < count; c++)
         if (records[c]) copySlip(&skid->car[c], records[c]);
+    return changed;
 }
 
 float skidFogFade(const float point[3], const float camera[3], int fog, int divideBy3)
@@ -264,12 +267,84 @@ static EffectVertex effectVertex(const float origin[3], const SkidStripVertex *s
                           (uint8_t)(s->colour >> 16), (uint8_t)(s->colour >> 8), (uint8_t)s->colour, 255};
 }
 
+/* Shared by the simulation-thread builder and its host reference, off the stack. */
+static SkidStripVertex strip[2 * SKID_NODES + 2];
+
+void skidMeshBuild(SkidMesh *mesh, const Skid *skid)
+{
+    static const float zero[3] = {0};
+    mesh->count = mesh->corners = 0;
+    for (unsigned s = 0; s < SKID_STRIPS; ++s) {
+        mesh->first[s] = (uint16_t)mesh->count;
+        mesh->fade[s] = 1.0f;
+        if (skid->strips[s].head < 0) continue;
+        float origin[3];
+        const unsigned capacity = 2 + (SKID_CORNERS - mesh->corners) / 3;
+        const unsigned count = skidStripVertices(skid, s, zero, 0, 0, origin, strip, capacity);
+        for (unsigned i = 0; i < count; ++i) {
+            mesh->vertices[mesh->count++] = effectVertex(origin, strip + i);
+            if (i < 2) continue;
+            /* Preserve packet order, including the winding of every other triangle. */
+            mesh->indices[mesh->corners++] = (uint16_t)(mesh->count - 3);
+            mesh->indices[mesh->corners++] = (uint16_t)(mesh->count - 2);
+            mesh->indices[mesh->corners++] = (uint16_t)(mesh->count - 1);
+        }
+    }
+    mesh->first[SKID_STRIPS] = (uint16_t)mesh->count;
+}
+
+static void tint(EffectVertex *v, int32_t levelValue, float fade)
+{
+    const uint32_t colour = grey(levelValue, fade);
+    v->r = (uint8_t)(colour >> 16);
+    v->g = (uint8_t)(colour >> 8);
+    v->b = (uint8_t)colour;
+}
+
+unsigned skidMeshView(SkidMesh *mesh, const Skid *skid, const float camera[3], int fog, int divideBy3,
+                      float limit, uint16_t *clipped)
+{
+    if (!mesh->count) return 0;
+    for (unsigned s = 0; s < SKID_STRIPS; ++s) {
+        unsigned i = mesh->first[s];
+        if (i == mesh->first[s + 1]) continue;
+        const SkidNode *n = &skid->node[skid->strips[s].head];
+        const float fade = skidFogFade(n->p, camera, fog, divideBy3);
+        if (fade == mesh->fade[s]) continue;
+        mesh->fade[s] = fade;
+        /* The first node supplies both the initial edge and the next pair. */
+        tint(mesh->vertices + i++, n->i0, fade);
+        tint(mesh->vertices + i++, n->i1, fade);
+        while (i < mesh->first[s + 1]) {
+            tint(mesh->vertices + i++, n->i0, fade);
+            tint(mesh->vertices + i++, n->i1, fade);
+            if (i < mesh->first[s + 1]) n = &skid->node[n->next];
+        }
+    }
+    if (!(limit > 0.0f)) return mesh->corners;
+    /* Mirror: preserve the old per-axis, per-triangle reach test, computing
+     * each corner's mask once. Do not compact or reorder the main view. */
+    uint8_t outside[SKID_VERTICES];
+    for (unsigned i = 0; i < mesh->count; ++i) {
+        const EffectVertex *v = &mesh->vertices[i];
+        outside[i] = (fabsf(v->x - camera[0]) > limit) |
+                     ((fabsf(v->y - camera[1]) > limit) << 1) |
+                     ((fabsf(v->z - camera[2]) > limit) << 2);
+    }
+    unsigned kept = 0;
+    for (unsigned i = 0; i < mesh->corners; i += 3) {
+        const uint16_t *tri = mesh->indices + i;
+        if (outside[tri[0]] & outside[tri[1]] & outside[tri[2]]) continue;
+        clipped[kept++] = tri[0];
+        clipped[kept++] = tri[1];
+        clipped[kept++] = tri[2];
+    }
+    return kept;
+}
+
 size_t skidTriangles(const Skid *skid, const float camera[3], int fog, int divideBy3, EffectVertex *out,
                      size_t capacity)
 {
-    /* Static, not on the stack: 18 KB here on top of raceSession's 16 KB frame overruns the 3DS main
-     * thread's 32 KB stack. */
-    static SkidStripVertex strip[2 * SKID_NODES + 2];
     size_t used = 0;
     for (unsigned s = 0; s < SKID_STRIPS; s++) {
         float origin[3];

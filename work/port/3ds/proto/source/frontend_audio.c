@@ -154,6 +154,22 @@ void feAudioStopTrack(void)
 	diagLog("AUDIO frontend override stop: menu list from index=%d level index=%u", g_music.index, menuIndex());
 }
 
+bool feAudioLeaveList(void)
+{
+	if (!g_open || g_override) return false;
+	fmusicStop(&g_music);  /* retains the current list index */
+	return true;
+}
+
+void feAudioReturnToList(void)
+{
+	if (!g_open || g_override || aptShouldClose()) return;
+	audioPlayerMusicSetGain(musicIndexGain(menuIndex()));
+	fmusicStartAt(&g_music, &g_musicOps, g_soundOn, g_music.index);
+	g_lastTick = svcGetSystemTick();
+	diagLog("AUDIO frontend playlist restored index=%d gain=%u", g_music.index, menuIndex());
+}
+
 void feAudioSetMusic(bool musicOn)
 {
 	g_musicOn = musicOn;

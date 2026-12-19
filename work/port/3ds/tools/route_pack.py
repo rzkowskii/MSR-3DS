@@ -86,9 +86,11 @@ def ground_heights(collision_path, markers, ceiling=None):
                     ('originZ', C.c_float), ('cellSize', C.c_float), ('vertices', C.c_void_p), ('cells', C.c_void_p)]
     source = HERE.parent / 'proto' / 'source' / 'collision.c'
     with tempfile.TemporaryDirectory(prefix='msr-ground-') as work:
-        lib = Path(work) / 'collision.so'
-        subprocess.run(['cc', '-shared', '-fPIC', '-O2', '-ffp-contract=off', '-I', str(source.parent),
-                        str(source), str(source.with_name('vehicle_groundprobe.c')), '-lm', '-o', str(lib)], check=True, timeout=120)
+        lib = route_all.msr_native.library()
+        if lib is None:
+            lib = Path(work) / 'collision.so'
+            subprocess.run(['cc', '-shared', '-fPIC', '-O2', '-ffp-contract=off', '-I', str(source.parent),
+                            str(source), str(source.with_name('vehicle_groundprobe.c')), '-lm', '-o', str(lib)], check=True, timeout=120)
         dll = C.CDLL(str(lib))
         dll.collisionLoad.argtypes = [C.POINTER(Grid), C.c_char_p]
         dll.collisionLoad.restype = C.c_bool

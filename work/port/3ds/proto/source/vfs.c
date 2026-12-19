@@ -1,10 +1,10 @@
-/* Pack archive reader (VPAK2). See vfs.h and tools/vpak.py (the writer; it documents the format).
+/* Pack archive reader (VPAK2 and VPAK3). See vfs.h and tools/vpak.py (the writer; it documents the format).
  *
- * Layout recap (little-endian): 64-byte header {"MSRVPAK2", version, chunkSize, entryCount, multiRunCount, chunkCount,
+ * Layout recap (little-endian): 64-byte header {magic, version, chunkSize, entryCount, multiRunCount, chunkCount,
  * dataEnd, indexOffset, totalSize, 3 reserved words, crc32 of the first 60 bytes}; the distinct data chunks from byte
- * 64 to dataEnd; at indexOffset a fan-out table of 4097 u32 (record counts below each 12-bit hash prefix), then
- * entryCount 24-byte records {u64 pathHash, u32 size, u32 crc32, u32 a, u32 b} sorted by the 64-bit FNV-1a hash of the
- * pack-relative path, then multiRunCount 8-byte runs {u32 fileOffset, u32 dataOffset}. A directory record has size
+ * 64 to dataEnd; at indexOffset a fan-out table of 4097 u32 (record counts below each bucket), then
+ * entryCount 24-byte records {u64 pathHash, u32 size, u32 crc32, u32 a, u32 b} sorted within buckets by the full 64-bit
+ * FNV-1a hash of the pack-relative path, then multiRunCount 8-byte runs {u32 fileOffset, u32 dataOffset}. A directory record has size
  * 0xFFFFFFFF. A file with b == 1 is one contiguous run starting at data offset a; with b >= 2 its runs are
  * run[a .. a+b). Trailing sections (index CRC, path names for tools) are never read here.
  *
@@ -19,13 +19,17 @@
  * (diagLog on the console, the hook set with vfs_set_log elsewhere), so a bad archive shows up in msr.log instead
  * of as circuits that silently go missing.
  *
- * RAM: the 16 KB fan-out table; per open file a small record and, for files split into several runs, their run table
+ * RAM: the 16 KiB fan-out table and optional 57 KiB cache of recent index records and short run lists.
+ * Per open file a small record and, for files split into several runs, their run table
  * (8 bytes per run); small reads (stdio's default buffer) are served from a 16 KB read-ahead window allocated on the
  * first small read. Whole-archive indexes are never loaded. */
 #include <stdio.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include "vfs.h"
+#ifdef MSR_ROMFS
+#include "image_path.h"
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -60,6 +64,8 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #define VPAK_HEADER_BYTES 64u
 #define VPAK_VERSION 2u
+#define VPAK_GROUPED_VERSION 3u
+#define VPAK_GROUPED_MAGIC "MSRVPAK3"
 #define VPAK_FANOUT_BITS 12
 #define VPAK_FANOUT_SLOTS (1u << VPAK_FANOUT_BITS)
 #define VPAK_FANOUT_BYTES (4u * (VPAK_FANOUT_SLOTS + 1u))
@@ -70,11 +76,35 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 #define VPAK_MAX_RUNS_PER_FILE (1u << 16)
 #define VPAK_BULK_RECORDS 2048u   /* buckets up to this size are read with a single request */
 #define VFS_KEY_MAX 256
-#define VFS_READAHEAD 16384u      /* window for small reads */
+#define VFS_READAHEAD 16384u      /* window for streaming or random access */
+#define VFS_SMALL_FILE (132u * 1024u) /* up to a 128 KiB texture plus its header */
 #define VFS_DIRECT_MIN 8192u      /* reads at least this big go straight to the archive */
 #define VFS_SLICE (256u * 1024u)  /* longest single archive request; the lock is released between slices */
 #define VFS_NOTE 400
 #define VFS_PREFIX_MAX 192
+
+/* PACK.txt checks a file before its loader opens it, and often the frontend
+ * has just probed it too. Cache only metadata belonging to this read-only
+ * mount. Keep using the file descriptor for all contents and CRC checks. */
+enum { HOT_ENTRIES = 2048, HOT_LISTS = 64, HOT_RUNS = 16 };
+typedef struct {
+	uint32_t first, count;
+	uint8_t data[HOT_RUNS * VPAK_RUN_BYTES];
+} RecentList;
+/* Spend the same record space on VPAK3 groups as on VPAK2 single
+ * entries. A larger bucket or a failed allocation uses the disk path. */
+enum { HOT_GROUPS = 2, GROUP_ENTRIES = HOT_ENTRIES / HOT_GROUPS };
+typedef struct {
+	uint32_t key[HOT_GROUPS], next;
+	uint8_t data[HOT_GROUPS][GROUP_ENTRIES * VPAK_RECORD_BYTES];
+} RecentGroups;
+typedef struct {
+	union {
+		uint8_t records[HOT_ENTRIES][VPAK_RECORD_BYTES];
+		RecentGroups groups;
+	};
+	RecentList lists[HOT_LISTS];
+} RecentIndex;
 
 typedef struct Mount {
 	VfsMountState state;
@@ -85,9 +115,11 @@ typedef struct Mount {
 	int retired;             /* no longer the current mount: freed when the last reference goes */
 	unsigned attempts;       /* consecutive transient mount failures for this prefix (state VFS_UNKNOWN) */
 	int lookupErrorLogged;
+	int grouped;
 	uint64_t indexOffset, runsOffset, totalSize;
 	uint32_t entryCount, runCount, dataEnd;
 	uint32_t *fanout;
+	RecentIndex *recent;
 } Mount;
 
 typedef struct {
@@ -109,7 +141,7 @@ typedef struct Served {
 	Run *runs;            /* &single, or a malloc'd table */
 	uint32_t runCount, cursor;
 	unsigned char *cache; /* read-ahead window */
-	uint32_t cacheStart, cacheLength;
+	uint32_t cacheStart, cacheLength, cacheCapacity;
 } Served;
 
 static Mount *g_current;   /* the mount for the pack root last used; NULL until the first archived path is looked up */
@@ -148,10 +180,22 @@ static uint32_t crc32Bytes(const uint8_t *p, size_t n)
 	return ~crc;
 }
 
-static uint64_t fnv1a64(const char *s)
+/* VPAK2 uses the high 12 bits of the path hash. VPAK3 takes the low
+ * 12 bits of the prefix hash so adjacent circuit numbers stay distinct.
+ * Match tools/vpak.py index_bucket for directories and files alike. */
+static uint64_t pathHash(const char *s, int grouped, unsigned *bucket)
 {
 	uint64_t h = 14695981039346656037ull;
-	for (; *s; s++) h = (h ^ (unsigned char)*s) * 1099511628211ull;
+	unsigned components = grouped ? (*s == 'v' ? 3u : 2u) : 0u;
+	for (; *s; s++) {
+		if (*s == '/' && components) {
+			components--;
+			if (!components) *bucket = (unsigned)h & (VPAK_FANOUT_SLOTS - 1u);
+		}
+		h = (h ^ (unsigned char)*s) * 1099511628211ull;
+	}
+	if (!grouped) *bucket = (unsigned)(h >> (64 - VPAK_FANOUT_BITS));
+	else if (components) *bucket = (unsigned)h & (VPAK_FANOUT_SLOTS - 1u);
 	return h;
 }
 
@@ -194,6 +238,7 @@ static void mountFree(Mount *m)
 {
 	if (m->fd >= 0) close(m->fd);
 	free(m->fanout);
+	free(m->recent);
 	free(m);
 }
 
@@ -204,6 +249,8 @@ static void mountKill(Mount *m)
 	free(m->fanout);
 	m->fd = -1;
 	m->fanout = NULL;
+	free(m->recent);
+	m->recent = NULL;
 	m->state = VFS_UNKNOWN;
 }
 
@@ -233,7 +280,11 @@ static MountResult validateMount(Mount *m, const char **why)
 	if (fileSize < 0) { *why = "cannot get the file size"; return MOUNT_TRANSIENT; }
 	if (fileSize < (off_t)VPAK_HEADER_BYTES) { *why = "shorter than its header"; return MOUNT_INVALID; }
 	if (readAt(m, 0, header, sizeof header) != 0) { *why = "header read failed"; return MOUNT_TRANSIENT; }
-	if (memcmp(header, "MSRVPAK2", 8) || le32(header + 8) != VPAK_VERSION) { *why = "not a VPAK2 archive"; return MOUNT_INVALID; }
+	m->grouped = !memcmp(header, VPAK_GROUPED_MAGIC, 8) && le32(header + 8) == VPAK_GROUPED_VERSION;
+	if (!m->grouped && (memcmp(header, "MSRVPAK2", 8) || le32(header + 8) != VPAK_VERSION)) {
+		*why = "expected MSRVPAK2 or " VPAK_GROUPED_MAGIC;
+		return MOUNT_INVALID;
+	}
 	if (le32(header + 60) != crc32Bytes(header, 60)) { *why = "header checksum mismatch"; return MOUNT_INVALID; }
 	uint32_t chunk = le32(header + 12);
 	m->entryCount = le32(header + 16);
@@ -291,7 +342,12 @@ static Mount *openMount(const char *prefix, size_t prefixLength, unsigned attemp
 	char path[sizeof m->prefix + sizeof VFS_ARCHIVE_NAME];
 	memcpy(path, prefix, prefixLength);
 	memcpy(path + prefixLength, VFS_ARCHIVE_NAME, sizeof VFS_ARCHIVE_NAME);
+#ifdef MSR_ROMFS
+	char image[MSR_IMAGE_PATH_BYTES];
+	int fd = open(imageReadPath(path, image), O_RDONLY);
+#else
 	int fd = open(path, O_RDONLY);
+#endif
 	if (fd < 0) {
 		int err = errno;
 		if (err == ENOENT || err == ENOTDIR) {
@@ -311,8 +367,9 @@ static Mount *openMount(const char *prefix, size_t prefixLength, unsigned attemp
 	int err = errno;
 	if (result == MOUNT_OK) {
 		m->state = VFS_READY;
-		snprintf(note, VFS_NOTE, "VFS mounted %s: %u entries, %llu bytes", path, (unsigned)m->entryCount,
-		         (unsigned long long)m->totalSize);
+		m->recent = calloc(1, sizeof *m->recent);   /* optional, all misses take the ordinary path */
+		snprintf(note, VFS_NOTE, "VFS mounted %s: %u entries, %llu bytes VPAK%u", path, (unsigned)m->entryCount,
+		         (unsigned long long)m->totalSize, m->grouped ? VPAK_GROUPED_VERSION : VPAK_VERSION);
 		return m;
 	}
 	close(fd);
@@ -331,34 +388,69 @@ static Mount *openMount(const char *prefix, size_t prefixLength, unsigned attemp
 	return m;
 }
 
+/* The fan-out table is immutable on a mount, so the first record
+ * identifies a nonempty bucket. Zero means vacant. Lock held. */
+static const uint8_t *readGroup(Mount *m, uint32_t first, uint32_t count, uint64_t base)
+{
+	RecentGroups *groups = &m->recent->groups;
+	for (unsigned i = 0; i < HOT_GROUPS; i++) {
+		if (groups->key[i] == first + 1u) {
+			g_stats.indexHits++;
+			return groups->data[i];
+		}
+	}
+	unsigned i = groups->next;
+	groups->key[i] = 0;   /* a failed read may have overwritten the old bytes */
+	g_stats.indexReads++;
+	g_stats.indexBytes += (size_t)count * VPAK_RECORD_BYTES;
+	if (readAt(m, base, groups->data[i], (size_t)count * VPAK_RECORD_BYTES) != 0) return NULL;
+	groups->key[i] = first + 1u;
+	groups->next = (i + 1u) % HOT_GROUPS;
+	return groups->data[i];
+}
+
 /* Finds the record for `key`. Returns 1 found, 0 absent, -1 on a read error or an inconsistent record. Lock held. */
 static int mountLookup(Mount *m, const char *key, Entry *entry)
 {
 	g_stats.lookups++;
-	uint64_t hash = fnv1a64(key);
-	unsigned bucket = (unsigned)(hash >> (64 - VPAK_FANOUT_BITS));
+	unsigned bucket = 0;
+	uint64_t hash = pathHash(key, m->grouped, &bucket);
 	uint32_t first = m->fanout[bucket], count = m->fanout[bucket + 1] - first;
 	if (!count) return 0;
 	uint64_t base = m->indexOffset + VPAK_FANOUT_BYTES + (uint64_t)first * VPAK_RECORD_BYTES;
-	uint8_t *bulk = NULL;
-	if (count <= VPAK_BULK_RECORDS) {
-		bulk = malloc((size_t)count * VPAK_RECORD_BYTES);
-		if (!bulk || readAt(m, base, bulk, (size_t)count * VPAK_RECORD_BYTES) != 0) {
-			int err = bulk ? errno : ENOMEM;
-			free(bulk);
+	/* A zero hash is valid. Always look it up on disk (empty slots are zero). */
+	uint8_t *slot = m->recent && !m->grouped && hash ? m->recent->records[hash & (HOT_ENTRIES - 1u)] : NULL;
+	int found = slot && le64(slot) == hash;
+	const uint8_t *bulk = NULL;
+	uint8_t *temporary = NULL;
+	if (m->grouped && m->recent && count <= GROUP_ENTRIES) {
+		bulk = readGroup(m, first, count, base);
+		if (!bulk) return -1;
+	} else if (!found && count <= VPAK_BULK_RECORDS) {
+		g_stats.indexReads++;
+		g_stats.indexBytes += (size_t)count * VPAK_RECORD_BYTES;
+		temporary = malloc((size_t)count * VPAK_RECORD_BYTES);
+		if (!temporary || readAt(m, base, temporary, (size_t)count * VPAK_RECORD_BYTES) != 0) {
+			int err = temporary ? errno : ENOMEM;
+			free(temporary);
 			errno = err;
 			return -1;
 		}
+		bulk = temporary;
 	}
 	uint8_t single[VPAK_RECORD_BYTES];
-	const uint8_t *record = NULL;
+	const uint8_t *record = found ? slot : NULL;
+	if (found) g_stats.indexHits++;
 	uint32_t low = 0, high = count;
-	int found = 0;
-	while (low < high) {
+	while (!found && low < high) {
 		uint32_t mid = low + (high - low) / 2;
 		if (bulk) record = bulk + (size_t)mid * VPAK_RECORD_BYTES;
-		else if (readAt(m, base + (uint64_t)mid * VPAK_RECORD_BYTES, single, sizeof single) == 0) record = single;
-		else { int err = errno; free(bulk); errno = err; return -1; }
+		else {
+			g_stats.indexReads++;
+			g_stats.indexBytes += sizeof single;
+			if (readAt(m, base + (uint64_t)mid * VPAK_RECORD_BYTES, single, sizeof single) != 0) return -1;
+			record = single;
+		}
 		uint64_t candidate = le64(record);
 		if (candidate == hash) { found = 1; break; }
 		if (candidate < hash) low = mid + 1;
@@ -385,7 +477,8 @@ static int mountLookup(Mount *m, const char *key, Entry *entry)
 			if (!sane) { result = -1; errno = EIO; }
 		}
 	}
-	free(bulk);
+	if (result > 0 && slot && record != slot) memcpy(slot, record, VPAK_RECORD_BYTES);
+	free(temporary);
 	if (result > 0) g_stats.hits++;
 	return result;
 }
@@ -545,32 +638,48 @@ static int servedRead(void *cookie, char *buffer, VfsLength length)
 	if (left <= 0 || length <= 0) return 0;
 	size_t want = (size_t)length < (size_t)left ? (size_t)length : (size_t)left;
 	if (want > (size_t)INT_MAX) want = (size_t)INT_MAX;   /* the cookie returns an int */
-	int result = -1;
-	if (want >= VFS_DIRECT_MIN) {
-		if (copyRange(s, (uint32_t)s->position, (uint8_t *)buffer, (uint32_t)want) == 0) {
-			s->position += (int64_t)want;
-			result = (int)want;
+	/* A loader often reads a small header followed by one large payload.
+	 * Reuse the prefix already fetched for the header, even when stdio
+	 * requests the rest straight into the caller's buffer. */
+	const uint32_t position = (uint32_t)s->position;
+	uint32_t cached = 0;
+	if (s->cache && position >= s->cacheStart && position < s->cacheStart + s->cacheLength) {
+		VFS_LOCK();
+		int ready = s->mount->state == VFS_READY && s->mount->fd >= 0;
+		VFS_UNLOCK();
+		if (!ready) { errno = EIO; return -1; }
+		cached = s->cacheStart + s->cacheLength - position;
+	} else if (want < VFS_DIRECT_MIN) {
+		if (!s->cache) {
+			/* The vehicle CRC pass and model loaders stream small files
+			 * from the start. Keep the smaller window for a first seek,
+			 * large files, and memory pressure on either console. */
+			uint32_t cap = s->size < VFS_READAHEAD ? s->size : VFS_READAHEAD;
+			if (position == 0 && s->size <= VFS_SMALL_FILE) cap = s->size;
+			s->cache = malloc(cap);
+			if (!s->cache && cap > VFS_READAHEAD) {
+				cap = VFS_READAHEAD;
+				s->cache = malloc(cap);
+			}
+			if (!s->cache) { errno = ENOMEM; return -1; }
+			s->cacheCapacity = cap;
 		}
-	} else {
-		/* small request (stdio's default buffer): serve it from the read-ahead window, refilling on a miss */
-		uint32_t position = (uint32_t)s->position;
-		int ok = 1;
-		if (!s->cache || position < s->cacheStart || position >= s->cacheStart + s->cacheLength) {
-			uint32_t window = s->size - position < VFS_READAHEAD ? s->size - position : VFS_READAHEAD;
-			if (!s->cache) s->cache = malloc(s->size < VFS_READAHEAD ? s->size : VFS_READAHEAD);
-			if (!s->cache) { errno = ENOMEM; ok = 0; }
-			else if (copyRange(s, position, s->cache, window) != 0) { s->cacheLength = 0; ok = 0; }
-			else { s->cacheStart = position; s->cacheLength = window; }
-		}
-		if (ok) {
-			uint32_t available = s->cacheStart + s->cacheLength - position;
-			if (want > available) want = available;
-			memcpy(buffer, s->cache + (position - s->cacheStart), want);
-			s->position += (int64_t)want;
-			result = (int)want;
-		}
+		uint32_t window = s->size - position;
+		if (window > s->cacheCapacity) window = s->cacheCapacity;
+		s->cacheLength = 0;
+		if (copyRange(s, position, s->cache, window) != 0) return -1;
+		s->cacheStart = position;
+		s->cacheLength = cached = window;
 	}
-	return result;
+	/* Small reads may stop at a window boundary. Large reads keep the same
+	 * return size and slicing as before. Advance only after a complete read. */
+	if (want < VFS_DIRECT_MIN && want > cached) want = cached;
+	if (cached > want) cached = (uint32_t)want;
+	if (cached) memcpy(buffer, s->cache + (position - s->cacheStart), cached);
+	if (want > cached && copyRange(s, position + cached, (uint8_t *)buffer + cached,
+	                               (uint32_t)want - cached) != 0) return -1;
+	s->position += (int64_t)want;
+	return (int)want;
 }
 
 static VfsPos servedSeek(void *cookie, VfsPos offset, int whence)
@@ -622,8 +731,16 @@ static int loadRuns(Served *s, const Entry *entry)
 	size_t bytes = (size_t)entry->b * VPAK_RUN_BYTES;
 	uint8_t *raw = malloc(bytes);
 	Run *runs = malloc((size_t)entry->b * sizeof *runs);
-	int ok = raw && runs && readAt(m, m->runsOffset + (uint64_t)entry->a * VPAK_RUN_BYTES, raw, bytes) == 0;
-	if (ok) g_stats.runTableReads++;
+	RecentList *list = m->recent && entry->b <= HOT_RUNS ? &m->recent->lists[entry->a % HOT_LISTS] : NULL;
+	int hit = list && list->first == entry->a && list->count == entry->b;
+	int ok = raw && runs;
+	if (ok && hit) {
+		memcpy(raw, list->data, bytes);
+		g_stats.runTableHits++;
+	} else if (ok) {
+		ok = readAt(m, m->runsOffset + (uint64_t)entry->a * VPAK_RUN_BYTES, raw, bytes) == 0;
+		if (ok) g_stats.runTableReads++;
+	}
 	for (uint32_t i = 0; ok && i < entry->b; i++) {
 		runs[i].fileOffset = le32(raw + (size_t)i * VPAK_RUN_BYTES);
 		runs[i].dataOffset = le32(raw + (size_t)i * VPAK_RUN_BYTES + 4);
@@ -636,6 +753,11 @@ static int loadRuns(Served *s, const Entry *entry)
 		uint32_t end = i + 1 < entry->b ? runs[i + 1].fileOffset : entry->size;
 		ok = runs[i].dataOffset >= VPAK_HEADER_BYTES && runs[i].dataOffset <= m->dataEnd &&
 		     end - runs[i].fileOffset <= m->dataEnd - runs[i].dataOffset;
+	}
+	if (ok && list && !hit) {
+		list->first = entry->a;
+		list->count = entry->b;
+		memcpy(list->data, raw, bytes);
 	}
 	free(raw);
 	if (!ok) {
@@ -689,6 +811,10 @@ FILE *vfs_fopen(const char *path, const char *mode)
 		VFS_UNLOCK();
 		return file;
 	}
+#ifdef MSR_ROMFS
+	char image[MSR_IMAGE_PATH_BYTES];
+	if (mode && mode[0] == 'r' && !strchr(mode, '+')) path = imageReadPath(path, image);
+#endif
 	return fopen(path, mode);
 }
 
@@ -703,6 +829,10 @@ int vfs_stat(const char *path, struct stat *st)
 		releaseMount(entry.mount);
 		return 0;
 	}
+#ifdef MSR_ROMFS
+	char image[MSR_IMAGE_PATH_BYTES];
+	path = imageReadPath(path, image);
+#endif
 	return stat(path, st);
 }
 
@@ -769,6 +899,8 @@ void vfs_get_stats(VfsStats *out)
 {
 	VFS_LOCK();
 	*out = g_stats;
+	if (g_current && g_current->state == VFS_READY)
+		out->archiveVersion = g_current->grouped ? VPAK_GROUPED_VERSION : VPAK_VERSION;
 	VFS_UNLOCK();
 }
 

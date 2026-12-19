@@ -186,7 +186,7 @@ const char *aiFieldLoad(AiField *out, const AiFieldRequest *q)
 }
 
 const char *aiFieldLoadQuickRace(AiField *out, const char *packRoot, const char *sceneRoot, const char *circuit,
-                                 bool night, const char *playerRoot, const char *playerIdent,
+                                 bool night, bool wet, const char *playerRoot, const char *playerIdent,
                                  const MenusPack *pack, const QrFieldPlan *plan)
 {
     memset(out, 0, sizeof *out);
@@ -197,7 +197,7 @@ const char *aiFieldLoadQuickRace(AiField *out, const char *packRoot, const char 
     for (int k = 0; !error && k < plan->oppCount; k++) {
         const QrGridEntry *e = &plan->opp[k];
         int roof = 0;
-        const char *slug = qrFindVehicleSlug(pack, e->carIdx, e->colour, night, &roof);
+        const char *slug = qrFindVehicleSlug(pack, e->carIdx, e->colour, night, wet, &roof);
         if (!slug) slug = "@scene";
         error = loadCar(out, k, &q, slug);
         out->spec[k] = (RaceOpponentSpec){.params = &out->params[k], .body = &out->body[k],
@@ -230,7 +230,7 @@ const char *aiFieldLoadDemo(AiField *out, const char *packRoot, const char *scen
     if (oppCount > AI_FIELD_MAX) oppCount = AI_FIELD_MAX;
     for (int k = 0; !error && k < oppCount; k++) {
         int roof = 0;
-        const char *slug = qrFindVehicleSlug(pack, demo->carIdx[k + 1], demo->colour[k + 1], night, &roof);
+        const char *slug = qrFindVehicleSlug(pack, demo->carIdx[k + 1], demo->colour[k + 1], night, false, &roof);
         if (!slug) slug = "@scene";
         error = loadCar(out, k, &q, slug);
         out->spec[k] = (RaceOpponentSpec){.params = &out->params[k], .body = &out->body[k],

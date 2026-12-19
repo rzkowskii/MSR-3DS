@@ -265,6 +265,19 @@ static void padStage(VehicleSim *s)
     s->pendingShifts=VEHICLE_SHIFT_NONE;
     wrf(car,0x320,steer);wrf(car,0x324,a);wrf(car,0x328,b);
 }
+/* The AI can reach its steering target exactly, leaving 0/0 in the
+ * geometric controller (ai_geom.c). Keep that controller's observable
+ * result intact. At the input boundary release just the bad axis, including
+ * for finished cars that bypass the quantised write-back. All ordinary
+ * input words go through unchanged, including values outside [-1,1]. */
+static float inputAxis(uint8_t *car,int offset)
+{
+    float value=rdf(car,offset);
+    if (fabsf(value)<=0x1p23f) return value;   /* even 255 * value fits in int32 */
+    wrf(car,offset,0.0f);
+    return 0.0f;
+}
+
 static void holdStage(VehicleSim *s)
 {
     uint8_t *car=s->car;
@@ -277,7 +290,7 @@ static void holdStage(VehicleSim *s)
     /* 0x8c0115fc: the input of every car, human or computer, is stored as bytes (steer 127+127*s, pedals 255*p,
      * truncated) and read back, until the car has finished (0x8c03bc64 and 0x8c03bcba test D+0x220). */
     {
-        float st=rdf(car,0x320),pb=rdf(car,0x328),pa=rdf(car,0x324);
+        float st=inputAxis(car,0x320),pb=inputAxis(car,0x328),pa=inputAxis(car,0x324);
         float sv=127.0f*st;sv=sv+127.0f;
         uint8_t qs=(uint8_t)(int)sv,qb=(uint8_t)(int)(pb*255.0f),qa=(uint8_t)(int)(pa*255.0f);
         s->appliedPad=(VehicleSimPad){qs,qa,qb};

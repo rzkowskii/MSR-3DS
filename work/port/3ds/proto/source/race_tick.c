@@ -37,6 +37,7 @@ bool raceReadInput(RaceInput *input,int benchmarkRace,unsigned frameNo,bool labR
 	*labAbort=labRun && (input->pressed & KEY_START);
 	if (labRun) {input->held = input->pressed = 0;c.dx = c.dy = 0;}   /* the lab ignores the pad; START (read above) aborts */
 	const circlePosition look=camCstick(benchmarkRace<0 && !labRun);
+	g_ctlCfg.sampleVblanks=renderFrameInputVblanks();
 	controlsUpdate(&input->ctl,&g_ctlState,&g_ctlCfg,input->held,input->pressed,c.dx,c.dy,look.dx,look.dy);
 	bool restart=false;
 	{   /* Host harness hook, inert on the console (no environment): one restart at frame N, so a host run can prove the 4.4 reset. */
@@ -85,7 +86,7 @@ void raceDashboardInput(RaceCtx *c,RaceInput *input,bool *doRestart,bool *inspec
 			}
 			break;
 		case DASH_BTN_SOUND:
-			if (!dashboardSoundAvailable()) break;
+			if (!dashboardSoundAvailable() || audioPlayerNotice()) break;
 			g_soundOn=!g_soundOn;
 			audioPlayerSetMuted(!g_soundOn || g_qaAutopilot);   /* QA autopilot stays muted; locks still apply: compiled (non-HW builds) and test-run */
 			if (frontendActive) {
@@ -93,6 +94,24 @@ void raceDashboardInput(RaceCtx *c,RaceInput *input,bool *doRestart,bool *inspec
 				feStore.dirty=true;
 			}
 			diagLog("UX1 sound toggle=%d %s",g_soundOn,audioPlayerStatus());
+			break;
+		case DASH_BTN_NONE:
+			if (!frontendActive || feStore.settings.inGameMap) dash3dsMapTap(input->touchX,input->touchY);
+			break;
+		case DASH_BTN_LIVE:
+			if (c->livePanel && dashMarkHit(input->touchX,input->touchY) && diagRaceRecording()) {
+				*reportReason="manual (live)";
+				c->markUntil=svcGetSystemTick()+SYSCLOCK_ARM11*2ull;
+				break;
+			}
+			c->livePanel=!c->livePanel;
+			diagLog("DASH LIVE enabled=%d",c->livePanel);
+			break;
+		case DASH_BTN_NIGHT:
+			if (c->nightLift) {
+				*c->nightLift=(*c->nightLift+1u)%3u;
+				diagLog("RENDER NIGHT level=%u touch=1",*c->nightLift);
+			}
 			break;
 		case DASH_BTN_DEBUG: g_dashPage=false;menus3dsSetConsole(true);consoleClear();c->hudTime=1.0f; break;
 		default: break;
@@ -134,7 +153,7 @@ static bool raceTickOpponentGatePoints(GatePoint opponentPrevious[RACE_CARS_MAX]
 {
 	const bool trackOpponentGates=eventReady && opponentsActive && opponentGatesMapped &&
 	    simActive && (eventCanDrive(&cityEvent) || aiRaceHolding(&raceCars) ||
-	    (eventVersus() && cityEvent.phase==EVENT_COUNTDOWN && evsCarReleased(&cityEvs,&cityEvent,1)));
+	    ((cityEvs.quickGrid || eventVersus()) && cityEvent.phase==EVENT_COUNTDOWN && evsCarReleased(&cityEvs,&cityEvent,1)));
 	if (trackOpponentGates) {
 		for (int i=1;i<raceCars.count;i++) {
 			if (!raceCars.car[i].live) continue;
@@ -409,7 +428,7 @@ static void raceTickSounds(RaceCtx *c,const RaceStep *s,float tickStep)
 /* The camera step that belongs to one simulation step. */
 void raceTickCamera(void)
 {
-	retailCamTick(demoActive || (eventReady && cityEvent.phase==EVENT_RESULTS));   /* retail: one camera step per 30 Hz render */
+	retailCamTick(!demoActive && eventReady && cityEvent.phase==EVENT_RESULTS);   /* retail: one camera step per 30 Hz render */
 }
 
 /* The six-layer engine mixer for one simulation step; runs after the camera step. */
@@ -460,7 +479,7 @@ bool raceTickVehicle(RaceCtx *c,RaceStep *s,const RaceInput *input,bool doRestar
 	DriveReplaySimObservation qaControl;
 	if (c->qaReplay && canDrive) driveReplaySimInputObserved(c->qaReplay,c->race,steer,pedal,&qaControl);
 	if (c->capture->count && !raceTickCaptureInput(c,s,steer,pedal)) return false;
-	const bool liveDriveInput=c->benchmarkRace<0 && !c->renderTest && !g_qaAutopilot && !c->labRun && !(frontendActive && feFlow.launch.demoMode);
+	const bool liveDriveInput=c->benchmarkRace<0 && !c->renderTest && !g_qaAutopilot && !c->labRun && !demoActive;
 	/* Countdown holds the car inside VehicleSim after the pad has been read. */
 	const bool applyDriveInput=canDrive ||
 	    (eventReady && cityEvent.phase==EVENT_COUNTDOWN && (liveDriveInput || c->capture->count));
@@ -579,7 +598,7 @@ bool raceTickVehicle(RaceCtx *c,RaceStep *s,const RaceInput *input,bool doRestar
 			}
 		}
 	}
-	if (opponentsActive && eventReady && eventVersus() && cityEvent.phase!=EVENT_RESULTS) {
+	if (opponentsActive && eventReady && (cityEvs.quickGrid || eventVersus()) && cityEvent.phase!=EVENT_RESULTS) {
 		/* Each car has its own release delay D+0x2c (qa/evidence/E7-b), before or after the player's. */
 		vehicleSimSetRunning(&vehicleSim,canDrive);
 		for (int i=1;i<raceCars.count;i++) {
@@ -659,7 +678,7 @@ void raceTickBegin(RaceCtx *c,RaceStep *s,float *steer,float *pedal)
 	}
 	s->oldX=c->race->x;s->oldZ=c->race->z;s->oldYaw=c->race->yaw;
 	s->previous=(GatePoint){c->race->x,c->race->y,c->race->z};
-	if (!c->qaReplay && !c->capture->count && (c->eventTest || driveAiRoute.count || ((g_qaAutopilot || (frontendActive && feFlow.launch.demoMode)) && selectedRoute.count && (!frontendActive || feFlow.state==MENUS_RACE))))
+	if (!c->qaReplay && !c->capture->count && (c->eventTest || driveAiRoute.count || (g_qaAutopilot && selectedRoute.count && (!frontendActive || feFlow.state==MENUS_RACE))))
 		{driveReplayInput(driveAiRoute.count?&driveAiRoute:&selectedRoute,c->race,c->replayLane,steer,pedal);*steer=eventKudosHostSteer(*steer);}
 	s->trackOpponentGates=raceTickOpponentGatePoints(s->opponentPrevious);
 	s->dispatchBefore=0;
@@ -838,7 +857,17 @@ void raceCameraPose(const RaceCtx *c,const RenderDrawState *seen,const RaceInput
 	*at  = fv(seen->race.x + fx * 2.6f, *carY+0.8f, seen->race.z + fz * 2.6f);
 	/* camera_race.c: the retail camera replaces that fallback pose, then the C-stick look. */
 	float camEye[3]={eye->x,eye->y,eye->z}, camAt[3]={at->x,at->y,at->z};
-	camRaceFrame(simActive && retailCamReady ? &seen->cam : NULL,simDrawOffset,(const float[3]){seen->race.x,*carY,seen->race.z},
+	float drop=simDrawOffset;
+	float centre[3]={seen->race.x,*carY,seen->race.z};
+	if (demoActive && seen->opponents && demoPlan.viewedCar>0 && demoPlan.viewedCar<seen->opponents->count) {
+		const RaceCar *car=&seen->opponents->car[demoPlan.viewedCar];
+		if (car->live && car->sim) {
+			memcpy(centre,car->sim->car+0x30,sizeof centre);
+			drop=car->drawOffset;
+			centre[1]-=drop;
+		}
+	}
+	camRaceFrame(simActive && retailCamReady ? &seen->cam : NULL,drop,centre,
 	             g_dashUi && !inspectCity ? &input->ctl : NULL,camEye,camAt);
 	*eye = fv(camEye[0],camEye[1],camEye[2]);
 	*at = fv(camAt[0],camAt[1],camAt[2]);

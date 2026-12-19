@@ -60,13 +60,16 @@ void camMirrorClose(void);
 
 /* Draws the world for the mirror's camera. sky has the longer far plane. */
 typedef void (*CamMirrorWorld)(const C3D_Mtx *view, const C3D_Mtx *projection, const C3D_Mtx *sky,
-                               C3D_FVec eye, C3D_FVec at, void *user);
-/* Inside a frame, before the main target is drawn. shown = camRaceMirrorStep's result for this frame. */
-void camMirrorDraw(bool shown, const CamObj *mirror, float drop, u32 clearColour, CamMirrorWorld world, void *user);
+                               C3D_FVec eye, void *user);
+/* Freeze one camera for CPU selection before FrameBegin and the matching rear pass inside the frame. */
+typedef struct { C3D_Mtx view, lens, sky; C3D_FVec eye, at; } CamMirrorView;
+void camMirrorPrepare(CamMirrorView *out, const CamObj *cam, float drop);
+/* cam == NULL hides the mirror. */
+void camMirrorDraw(const CamMirrorView *cam, u32 clearColour, bool flushRanges, CamMirrorWorld world, void *user);
 /* After the main 3D pass, on the top target: composite the mirror picture. Restores the 3D defaults. */
 void camMirrorShow(void);
 /* Flush what is drawn so far into the mirror target and clear only its depth (the Sky/Horizon pass uses the 10000 m lens,
  * the city pass the 900 m lens). Only valid inside the CamMirrorWorld callback. */
-void camMirrorDepthClear(void);
+void camMirrorDepthClear(bool flushRanges);
 
 #endif

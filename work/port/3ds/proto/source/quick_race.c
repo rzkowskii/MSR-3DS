@@ -119,7 +119,30 @@ static int roofCodeFromModel(const char *renderModel)
 	return 0;
 }
 
-const char *qrFindVehicleSlug(const MenusPack *pack, int carIdx, int colour, bool night, int *outRoof)
+/* E27 (0x8c035368): a missing saved roof falls back to Topless, Softtop,
+ * Hardtop in that order. Keep the actual car and paint slot together. */
+static int roofPriority(int roof, int style)
+{
+	return roof == style ? 3 : roof == 0 ? 2 : roof == 2 ? 1 : 0;
+}
+
+const MenusVehicle *qrRoofVariant(const MenusPack *pack, const MenusVehicle *choice, int style)
+{
+	if (!pack || !choice || !choice->sharedCircuit || !choice->carId || !choice->paintSlot || !choice->renderModel)
+		return choice;
+	const MenusVehicle *best = choice;
+	int priority = roofPriority(roofCodeFromModel(choice->renderModel), style);
+	for (int i = 0; priority < 3 && i < pack->vehicleCount; i++) {
+		const MenusVehicle *v = &pack->vehicles[i];
+		if (!v->sharedCircuit || !v->carId || !v->paintSlot || !v->renderModel || !v->slug ||
+		    strcmp(v->carId, choice->carId) || strcmp(v->paintSlot, choice->paintSlot)) continue;
+		int score = roofPriority(roofCodeFromModel(v->renderModel), style);
+		if (score > priority) { priority = score; best = v; }
+	}
+	return best;
+}
+
+const char *qrFindVehicleSlug(const MenusPack *pack, int carIdx, int colour, bool night, bool wet, int *outRoof)
 {
 	if (outRoof) *outRoof = 0;
 	if (!pack || carIdx < 0 || carIdx >= pack->carCount || !pack->cars[carIdx].ident) return NULL;
@@ -135,14 +158,8 @@ const char *qrFindVehicleSlug(const MenusPack *pack, int carIdx, int colour, boo
 		int score = 1;
 		if (paint == colour) score += 100;
 		else if (paint == 0) score += 20;
-		/* Prefer closed roof (soft/hard) at night, normal body during day. */
-		if (night) {
-			if (roof == 2) score += 12;
-			else if (roof == 1) score += 10;
-		} else {
-			if (roof == 0) score += 12;
-			else if (roof == 1) score += 8;
-		}
+		/* 0x8c0352d0. Rain takes precedence over night. Paint stays primary. */
+		score += wet ? (roof == 1 ? 3 : roof == 2 ? 2 : 1) : roofPriority(roof, night ? 2 : 0);
 		if (score > bestScore) {
 			bestScore = score;
 			best = v;
@@ -210,9 +227,19 @@ bool qrBuildPackDemo(const MenusPack *pack, int demoIndex, QrDemoOrigin origin,
 	out->name = d->name;
 	out->circuit = d->circuit;
 	out->timeoutSec = d->timeoutSec > 0 ? (float)d->timeoutSec : QR_DEFAULT_DEMO_TIMEOUT;
-	int count = 0;
-	/* Populate up to 3 demo cars from unlocked cars (or first pack cars if no unlock map). */
-	for (int i = 0; i < pack->carCount && count < 3; i++) {
+	uint8_t count = 0;
+	const MenusDemoGrid *g = &pack->demoGrids[demoIndex];
+	if (g->count) {
+		if (g->count < 1 || g->count > QR_MAX_DEMO_CARS || g->viewedCar < -1 || g->viewedCar >= g->count) return false;
+		for (int i = 0; i < g->count; i++) {
+			out->carIdx[i] = g->car[i];
+			out->colour[i] = g->paint[i];
+			memcpy(out->plate[i], g->plate[i], sizeof g->plate[i]);
+		}
+		count = (uint8_t)g->count;
+	}
+	/* Older packs have only D rows. Keep their unlocked-car fallback. */
+	for (int i = 0; !g->count && i < pack->carCount && count < 3; i++) {
 		if (groupUnlocked && !qrCarEligible(pack, groupUnlocked, i)) continue;
 		out->carIdx[count] = i;
 		out->colour[count] = 0;
@@ -234,7 +261,8 @@ bool qrBuildPackDemo(const MenusPack *pack, int demoIndex, QrDemoOrigin origin,
 		count = 1;
 	}
 	out->carCount = count;
-	out->viewedCar = randState ? (int)(qrRandNext(randState) % (uint32_t)count) : 0;
+	out->viewedCar = g->count && g->viewedCar >= 0 ? g->viewedCar :
+	                 randState ? (int)(qrRandNext(randState) % (uint32_t)count) : 0;
 	out->clearWeather = true;
 	out->suppressResults = true;
 	out->suppressSave = true;

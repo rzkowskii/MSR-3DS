@@ -91,6 +91,7 @@ void evcLine(const MenusFlow *f, int car, char *out, size_t capacity)
 {
     const MenusEvent *e=challengeOf(f,car);
     if (!e) { snprintf(out,capacity,"?"); return; }
+    if (e->timeMs<=0) { snprintf(out,capacity,"%s unavailable",f->pack->cars[car].ident); return; }
     snprintf(out,capacity,"%s %ld.%03ld",f->pack->cars[car].ident,
              (long)(e->timeMs/1000),(long)(e->timeMs%1000));
 }

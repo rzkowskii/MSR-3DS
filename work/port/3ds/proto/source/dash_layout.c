@@ -5,6 +5,37 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+void dashTraceFrame(DashTrace *trace, float ms)
+{
+    if (!(ms > 0 && ms <= 250)) {   /* pause, resume, or a new race */
+        *trace = (DashTrace){0};
+        return;
+    }
+    trace->ms[trace->next] = ms;
+    trace->next = (trace->next + 1) % DASH_HISTORY;
+    if (trace->count < DASH_HISTORY) trace->count++;
+}
+
+float dashTraceRate(const DashTrace *trace)
+{
+    float sum = 0;
+    for (unsigned i = 0; i < trace->count; ++i) sum += trace->ms[i];
+    return sum > 0 ? 1000.0f * trace->count / sum : 0;
+}
+
+void dashTraceText(const DashTrace *trace, char out[DASH_TRACE_TEXT])
+{
+    if (!trace->count) { out[0] = '-'; out[1] = 0; return; }
+    unsigned pos = 0;
+    for (unsigned n = 0; n < trace->count; n++) {
+        unsigned i = (trace->next + DASH_HISTORY - trace->count + n) % DASH_HISTORY;
+        unsigned tenths = (unsigned)(trace->ms[i] * 10.0f + 0.5f);
+        int size = snprintf(out + pos, DASH_TRACE_TEXT - pos, "%s%u", n ? "," : "", tenths);
+        if (size <= 0 || (unsigned)size >= DASH_TRACE_TEXT - pos) { out[0] = 0; return; }
+        pos += (unsigned)size;
+    }
+}
+
 static bool dashMapFitCore(DashMap *m, const float *xz, unsigned count, unsigned stride, DashRect box, float pad,
                            float maxScale)
 {
@@ -59,10 +90,112 @@ void dashMapProject(const DashMap *m, float x, float z, float *sx, float *sy)
     *sy = m->offY - (z - m->minZ) * m->scale;
 }
 
+bool dashMapFocus(const DashMap *base, float x, float z, DashMap *view, DashRect *crop)
+{
+    if (!base || !base->valid || !view || !crop) return false;
+    float px, py;
+    dashMapProject(base, x, z, &px, &py);
+    if (!isfinite(px) || !isfinite(py)) return false;
+    DashRect b = base->box;
+    crop->w = b.w * 0.5f;
+    crop->h = b.h * 0.5f;
+    crop->x = fminf(crop->w, fmaxf(0, px - b.x - crop->w * 0.5f));
+    crop->y = fminf(crop->h, fmaxf(0, py - b.y - crop->h * 0.5f));
+    *view = *base;
+    view->scale *= 2.0f;
+    view->offX = b.x + 2.0f * (base->offX - b.x - crop->x);
+    view->offY = b.y + 2.0f * (base->offY - b.y - crop->y);
+    return true;
+}
+
+bool dashRivalMarker(DashRect box, float x, float y, bool zoom, DashRivalMarker *out)
+{
+    if (!out || !(box.w >= 12 && box.h >= 12) || !isfinite(x) || !isfinite(y)) return false;
+    const int dx = (x > box.x + box.w - 3) - (x < box.x + 3);
+    const int dy = (y > box.y + box.h - 3) - (y < box.y + 3);
+    if (dx || dy) {
+        if (!zoom) return false;
+        x = fminf(box.x + box.w - 6, fmaxf(box.x + 6, x));
+        y = fminf(box.y + box.h - 6, fmaxf(box.y + 6, y));
+    }
+    *out = (DashRivalMarker){x, y, dx, dy};
+    return true;
+}
+
+static bool nearMarker(float x, float y, float otherX, float otherY, float gap)
+{
+    return fabsf(x - otherX) < gap && fabsf(y - otherY) < gap;
+}
+
+/* Keep the bearing and stay on the edge it came from. On a corner either
+ * edge is valid. On-track dots always keep their exact projected positions. */
+static void spreadArrow(DashRect box, float px, float py, DashRivalMarker *markers, unsigned count, unsigned index)
+{
+    DashRivalMarker *m = markers + index;
+    for (int step = 0; step <= 16; step++) {
+        int offset = ((step + 1) / 2) * (step & 1 ? 10 : -10);
+        for (int axis = 0; axis < 2; axis++) {
+            if (axis ? !m->dx : !m->dy) continue;
+            float x = m->x + (axis ? 0 : offset), y = m->y + (axis ? offset : 0);
+            if (x < box.x + 6 || x > box.x + box.w - 6 || y < box.y + 6 || y > box.y + box.h - 6) continue;
+            if (nearMarker(x, y, px, py, 14)) continue;
+            bool freeSpot = true;
+            for (unsigned j = 0; j < count; j++) {
+                const DashRivalMarker *other = markers + j;
+                if (j >= index && (other->dx || other->dy)) continue;
+                if (nearMarker(x, y, other->x, other->y, 10)) { freeSpot = false; break; }
+            }
+            if (freeSpot) { m->x = x; m->y = y; return; }
+        }
+    }
+}
+
+DashRect dashMapArrange(DashRect box, float playerX, float playerY, DashRivalMarker *markers, unsigned count)
+{
+    if ((count && !markers) || !isfinite(playerX) || !isfinite(playerY)) return (DashRect){0};
+    for (unsigned i = 0; i < count; i++) {
+        if (markers[i].dx || markers[i].dy) spreadArrow(box, playerX, playerY, markers, count, i);
+    }
+    if (!(box.w >= 56 && box.h >= 22)) return (DashRect){0};
+    /* Prefer the usual left corner opposite the player. The entire
+     * panel responds to touch even if all four corners are occupied. */
+    bool bottom = playerY < box.y + box.h * 0.5f;
+    for (unsigned corner = 0; corner < 4; corner++) {
+        float x = box.x + (corner & 1 ? box.w - 54 : 2);
+        float y = box.y + (bottom != (corner >= 2) ? box.h - 20 : 2);
+        DashRect hint = {x, y, 52, 18};
+        if (playerX > x - 10 && playerX < x + hint.w + 10 &&
+            playerY > y - 10 && playerY < y + hint.h + 10) continue;
+        unsigned i = 0;
+        for (; i < count; i++) {
+            if (markers[i].x > x - 7 && markers[i].x < x + hint.w + 7 &&
+                markers[i].y > y - 7 && markers[i].y < y + hint.h + 7) break;
+        }
+        if (i == count) return hint;
+    }
+    return (DashRect){0};
+}
+
+void dashRivalName(const char *ident, char out[DASH_RIVAL_NAME])
+{
+    unsigned n = 0;
+    if (ident) while (*ident && n + 1 < DASH_RIVAL_NAME) {
+        char c = *ident++;
+        /* Only show a model name from the catalog, never a path or a partial identifier. */
+        if (c == '_') c = ' ';
+        else if (!(c >= '0' && c <= '9') && !(c >= 'A' && c <= 'Z')) { n = 0; break; }
+        out[n++] = c;
+    }
+    if (ident && *ident) n = 0;
+    out[n] = 0;
+}
+
 /* Bottom strip of five 60x34 touch buttons (y 204..238) plus 26x24 top-right "..." toggle; all >= 24x24 (V13). */
 DashRect dashButtonRect(DashButton b)
 {
     if (b < 0 || b >= DASH_BTN_COUNT) return (DashRect){0, 0, 0, 0};
+    if (b == DASH_BTN_LIVE) return (DashRect){172.0f, 26.0f, 144.0f, 174.0f};
+    if (b == DASH_BTN_NIGHT) return (DashRect){220.0f, 0.0f, 72.0f, 24.0f};
     if (b == DASH_BTN_DEBUG) return (DashRect){294.0f, 0.0f, 26.0f, 24.0f};   /* "..." top-right, >= 24x24 */
     return (DashRect){4.0f + (float)b * 63.0f, 204.0f, 60.0f, 34.0f};
 }
@@ -70,6 +203,18 @@ DashRect dashButtonRect(DashButton b)
 static bool inRect(DashRect r, int x, int y)
 {
     return (float)x >= r.x && (float)x < r.x + r.w && (float)y >= r.y && (float)y < r.y + r.h;
+}
+
+/* Inside the Live panel only. On the timing page the entire panel
+ * opens Live, including this rectangle. */
+DashRect dashMarkRect(void)
+{
+    return (DashRect){258.0f, 105.0f, 54.0f, 26.0f};
+}
+
+bool dashMarkHit(int tx, int ty)
+{
+    return inRect(dashMarkRect(), tx, ty);
 }
 
 DashButton dashHitButton(int tx, int ty)
@@ -183,8 +328,8 @@ static void menuLayoutCore(DashMenuLayout *out, const char (*lines)[MENUS_VIEW_C
 {
     out->count = out->items = 0;
     out->helpFrom = out->helpTo = 0;
-    out->cursorItem = -1;
-    out->scrollUp = out->scrollDown = out->back = (DashRect){0};
+    dashMenuInvalidate(out);
+    out->scrollUp = out->scrollDown = (DashRect){0};
     if (nlines > DASH_MENU_MAX) nlines = DASH_MENU_MAX;
     int cur = -1, first = -1, last = -1;
     for (int i = 0; i < nlines; i++) if (lines[i][0] == '>' && itemLine(lines[i])) { cur = i; break; }
@@ -258,13 +403,16 @@ void dashMenuLayoutNative(DashMenuLayout *out, const char (*lines)[MENUS_VIEW_CO
 void dashMenuInvalidate(DashMenuLayout *layout)
 {
     layout->cursorItem = -1;
-    layout->back = (DashRect){0};
+    layout->back = layout->stereo = layout->quick = layout->handheld = (DashRect){0};
 }
 
 int dashMenuHit(const DashMenuLayout *l, int tx, int ty)
 {
     if (inRect(l->back, tx, ty)) return DASH_MENU_BACK;
     if (l->cursorItem < 0) return DASH_MENU_NONE;
+    if (inRect(l->stereo, tx, ty)) return DASH_MENU_STEREO;
+    if (inRect(l->quick, tx, ty)) return DASH_MENU_QUICK;
+    if (inRect(l->handheld, tx, ty)) return DASH_MENU_HANDHELD;
     if (inRect(l->scrollUp, tx, ty)) return DASH_MENU_UP;
     if (inRect(l->scrollDown, tx, ty)) return DASH_MENU_DOWN;
     for (int i = 0; i < l->count; i++)

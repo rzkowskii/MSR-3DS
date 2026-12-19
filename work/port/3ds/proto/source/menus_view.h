@@ -14,6 +14,15 @@
 
 typedef char MenusViewLines[MENUS_VIEW_ROWS][MENUS_VIEW_COLS + 1];
 
+typedef struct {
+	char event[56], course[72], details[64];
+	char goal[24], value[32], record[40], distance[24];
+	MenusMap map;
+} MenusEventPreview;
+
+/* Top screen for events, areas, circuits and race setup. Reads only the in-memory catalog and current profile. */
+bool menusViewEventPreview(const MenusFlow *flow, MenusEventPreview *preview);
+
 /* Fills every row with NUL-terminated text.
  * Returns the number of non-empty rows. */
 int menusViewRender(const MenusFlow *flow, MenusViewLines out);

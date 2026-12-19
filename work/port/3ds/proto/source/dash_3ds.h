@@ -7,6 +7,9 @@
 #include <citro3d.h>
 #include <stdbool.h>
 #include "dash_layout.h"
+#include "quick_panel.h"
+#include "handheld.h"
+#include "audio_stereo_ui.h"
 #include "menus_view.h"
 #include "route.h"
 #include "hud_compose.h"
@@ -27,6 +30,8 @@ typedef struct {
     int32_t lapHistoryMs[4];           /* up to 4 most recent completed lap times */
     unsigned standingsCount;           /* >1 when opponents are present */
     int standingsOrder[DASH_MAX_OPPONENTS + 1]; /* car indices 1st..Nth (0 = player) */
+    const char *standingCar[DASH_MAX_OPPONENTS + 1]; /* indexed by race car, not current rank */
+    unsigned oppCar[DASH_MAX_OPPONENTS]; /* car index for each live map marker */
     bool remainingClock;      /* currentMs is the event clock */
     bool deltaValid;
     const char *deltaLabel;   /* NULL uses the standard TARGET label. */
@@ -36,7 +41,10 @@ typedef struct {
     const char *circuit;      /* catalog identifier for an untimed drive */
     const char *objective;    /* event objective, one line */
     char kudos[40];
-    bool mapHidden;
+    bool mapHidden, nightPanel, marked;
+    const DashTrace *trace;    /* tap the timing panel for live inputs and frame history */
+    uint8_t steer, throttle, brake;
+    unsigned nightLift;
     bool playerValid;
     float playerX, playerZ, playerYaw;
     unsigned opponents;
@@ -52,7 +60,7 @@ typedef struct {
     bool flybyClockValid;     /* pre-race flyby local city clock (0x8c0740c4) */
 } DashData;
 
-/* Needs Citro3D initialised. Creates the bottom render target (RGB565, the console's framebuffer format). */
+/* Needs Citro3D initialised. Creates the colour-only RGBA8 bottom render target. */
 bool dash3dsOpen(void);
 void dash3dsClose(void);
 /* The backdrop reader thread (and any staged read) is stopped and joined: when the page changes again, before the card is
@@ -70,12 +78,19 @@ void dash3dsSetMap(const RoutePoint *points, unsigned count);
 void dash3dsSetMapScaled(const RoutePoint *points, unsigned count, bool scaleMap);
 /* Rebuild the cached background on the next dashboard frame after applet resume. */
 void dash3dsInvalidateMap(void);
+void dash3dsMapTap(int x, int y);
 void dash3dsMapDrawCounts(unsigned *cached, unsigned *lines);
 /* Inside C3D_FrameBegin/End, after the 3D draws. top may be NULL (no clock). Leaves C2D GPU state bound: the caller
  * must restore its own program/attributes/fragment state before the next 3D draw. */
-void dash3dsDrawRace(C3D_RenderTarget *top, const DashData *d);
+void dash3dsDrawRace(C3D_RenderTarget *top, const DashData *d, bool refreshBottom);
 /* Frontend page (menus_view rows) as touch rows on the bottom screen; fills *layout for dashMenuHit. */
 void dash3dsDrawMenu(const MenusViewLines lines, DashMenuLayout *layout, const char *footer, const char *backLabel);
+void dash3dsDrawSettings(const MenusViewLines lines, DashMenuLayout *layout, const char *backLabel, bool saved);
+void dash3dsDrawHandheld(const HandheldPanel *panel, int circleX);
+void dash3dsDrawQuickSetup(const MenusViewLines lines, DashMenuLayout *layout, const char *backLabel);
+void dash3dsDrawQuickPanel(const MenusFlow *flow, const QuickPanel *panel);
+void dash3dsDrawPause(const MenusViewLines lines, DashMenuLayout *layout, const char *backLabel);
+void dash3dsDrawStereo(const MenusViewLines lines, const AudioStereoUi *ui, const AudioStereoStatus *status);
 /* HOTFIX-3.1 top-screen title card for the frontend (menus): owns a GFX_TOP target while open, so open it only while
  * no other target drives the top screen (menus3dsRun, between race sessions). Port UI, procedural, no retail art.
  * frame = vblank counter (slow road/skyline drift); status and detail are optional one-line summaries. */
@@ -98,6 +113,6 @@ bool dash3dsTitleOpen(void);
 /* The frontend's render targets (top only while the title card is open), for menus_fe.c. NULL if not open. */
 C3D_RenderTarget *dash3dsMenuTarget(bool top);
 void dash3dsTitleClose(void);
-void dash3dsDrawTitle(unsigned frame, const char *status);
+void dash3dsDrawTitle(unsigned frame, const char *status, const MenusEventPreview *preview);
 #endif
 #endif

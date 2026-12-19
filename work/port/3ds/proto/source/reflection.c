@@ -70,7 +70,9 @@ bool reflectionHighlightBasis(const float transform[16],const float eye[3],const
     if (!unitVector(view)) return false;
     for (unsigned i=0;i<3;i++) {
         half[i]=transform[i*4]*view[0]+transform[i*4+1]*view[1]+transform[i*4+2]*view[2]+0.5f*light[i];
-        up[i]=transform[4+i];
+        /* The exported HighMap normals flip X/Z. The mesh transform already
+         * handles that for half, but its up row still has world-space signs. */
+        up[i]=i==1 ? transform[4+i] : -transform[4+i];
     }
     if (!unitVector(half)) return false;
     float dot=up[0]*half[0]+up[1]*half[1]+up[2]*half[2];

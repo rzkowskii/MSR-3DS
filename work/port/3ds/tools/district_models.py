@@ -79,7 +79,7 @@ def export(groups, entries, pack, prefix):
         first += len(tris) * 3
         merged.extend(tris)
     write_msh(pack / f"models/{prefix}.msh", merged, diagnostic_lighting=False, unindexed=True)
-    (pack / f"{prefix}_materials.txt").write_text("MSRM2\n" + "".join(lines), encoding="ascii")
+    (pack / f"{prefix}_materials.txt").write_text("MSRM2\n" + "".join(lines), encoding="ascii", newline="\n")
 
 
 def build(folders, areas):

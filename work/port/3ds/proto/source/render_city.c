@@ -1,6 +1,7 @@
 /* render_city.c: see render_city.h. */
 #ifdef __3DS__
 #include "render_city.h"
+#include "render_lens.h"
 #include "asset_hash.h"
 #include "camera_3ds.h"
 #include "camera_race.h"
@@ -87,11 +88,21 @@ static char cellsPath[256];
 static uint32_t cellsMeshFnv, cellsMaterialsCrc;
 static u16 *cellIndex;
 static u32 cellCapacity;
+static CellHistory *cellHistory, *mirrorHistory;
+static MeshRange cellWrites;
 static u16 *cellSelected;
 static u32 *cellFirst,*cellCount;       /* per material batch */
 static u8 *cellSkip;                    /* blended batches */
 static bool visibleFromCells,cellCopyPending,cachedTwoSided,cachedFrontOrder;
-/* Mirror-private cell/PVS scratch (allocated once at load when mirror is on; core 0 only, never races core 2). */
+/* Mirror-private selection scratch. The main thread takes it after the rear ticket.
+ * Only the main thread writes mirrorCellIndex, after retiring the previous frame. */
+static struct {
+	C3D_FVec planes[DRAW_CLIP_PLANES];
+	float eyeScale;
+	u32 spans,draws,corners;
+	MeshRange writes;
+	bool pending;
+} mirrorPlan;
 static u16 *mirrorCellIndex,*mirrorCellSelected;
 static u32 *mirrorCellFirst,*mirrorCellCount,mirrorCellCapacity;
 static CellSpan *mirrorCellSpans;
@@ -637,7 +648,7 @@ void renderCityPrepareScratch(void)
 		mirrorCellSelected=malloc(cells.nodes*sizeof *mirrorCellSelected);
 		mirrorCellFirst=malloc(cityBatchCount*sizeof *mirrorCellFirst);
 		mirrorCellCount=malloc(cityBatchCount*sizeof *mirrorCellCount);
-		mirrorCellSpans=malloc(((size_t)cells.runs+cells.ranges+1)*sizeof *mirrorCellSpans);
+		mirrorCellSpans=malloc((size_t)cells.spanCapacity*sizeof *mirrorCellSpans);
 		mirrorCellIndex=linearMemAlign(cap*sizeof *mirrorCellIndex,0x80);
 		if (pvs.block && pvs.nodes) mirrorPvsHidden=calloc(pvs.nodes,1);
 		if (mirrorCellSelected && mirrorCellFirst && mirrorCellCount && mirrorCellSpans && mirrorCellIndex &&
@@ -658,6 +669,9 @@ void renderCityPrepareScratch(void)
 			diagLog("RENDER MIRROR CELLS not used: no memory");
 		}
 	}
+	/* Optional ordinary memory only. The original linear buffers are also the caches. */
+	if (cellCapacity) cellHistory=cityCellsHistory(cityBatchCount,cellCapacity);
+	if (mirrorCellCapacity) mirrorHistory=cityCellsHistory(cityBatchCount,mirrorCellCapacity);
 }
 
 /* ------------------------------------------------------------------ video memory (queue P7) */
@@ -758,6 +772,33 @@ static void orderCityView(u32 nodes,const float eye[3])
 	stats.orderViews++;
 }
 
+/* Both views keep file order. Merge neighbours only if their retained indices also touch. */
+static u32 opaqueDrawList(OpaqueDraw *out,const u32 *first,const u32 *count,u32 *corners,u32 *materials)
+{
+	u32 draws=0;
+	*corners=0;
+	if (materials) *materials=0;
+	for (u32 i=0;i<opaqueBatchCount;i++) {
+		const u16 id=opaqueBatchIds[i];
+		if (!count[id]) continue;
+		const CityBatch *batch=&cityBatches[id];
+		if (materials) (*materials)++;
+		*corners+=count[id];
+		if (draws) {
+			OpaqueDraw *previous=&out[draws-1];
+			const CityBatch *material=&cityBatches[previous->batch];
+			if (previous->first+previous->count==first[id] && material->texture==batch->texture &&
+			    material->mode==batch->mode && material->twoSided==batch->twoSided &&
+			    meshPageOf(&city.pages,material->first)==meshPageOf(&city.pages,batch->first)) {
+				previous->count+=count[id];
+				continue;
+			}
+		}
+		out[draws++]=(OpaqueDraw){first[id],count[id],id};
+	}
+	return draws;
+}
+
 /* The visible opaque list from the box tree: the triangles of every node in view, material by material, planned for
  * the index buffer. viewer NULL keeps the back faces. False when this view cannot be gathered. Worker-safe. */
 static bool gatherCityView(const C3D_FVec planes[DRAW_CLIP_PLANES],const CellViewer *viewer,float eyeScale,
@@ -770,26 +811,22 @@ static bool gatherCityView(const C3D_FVec planes[DRAW_CLIP_PLANES],const CellVie
 	}
 	const u32 nodes=cityCellsSelectCut(&cells,plane,eyeScale,cut,cellSelected);
 	uint32_t back=0;
-	if (!cityCellsPlan(&cells,cellSelected,nodes,cellSkip,viewer,cellCapacity,cellFirst,cellCount,&back)) return false;
-	/* Materials in file order; neighbours with the same state are one draw. */
-	for (u32 i=0;i<opaqueBatchCount;i++) {
-		const u16 id=opaqueBatchIds[i];
-		if (!cellCount[id]) continue;
-		const CityBatch *batch=&cityBatches[id];
-		visibleOpaqueSpans++;
-		visibleOpaqueCorners+=cellCount[id];
-		if (visibleOpaqueCount) {
-			OpaqueDraw *previous=&visibleOpaque[visibleOpaqueCount-1];
-			const CityBatch *material=&cityBatches[previous->batch];
-			if (previous->first+previous->count==cellFirst[id] && material->texture==batch->texture &&
-			    material->mode==batch->mode && material->twoSided==batch->twoSided &&
-			    meshPageOf(&city.pages,material->first)==meshPageOf(&city.pages,batch->first)) {
-				previous->count+=cellCount[id];
-				continue;
-			}
-		}
-		visibleOpaque[visibleOpaqueCount++]=(OpaqueDraw){cellFirst[id],cellCount[id],id};
+	uint32_t outside=0;
+	CellViewer clipped;
+	if (viewer) {
+		clipped=*viewer;
+		clipped.plane=plane;
+		clipped.outsideCorners=&outside;
 	}
+	if (!cityCellsPlan(&cells,cellSelected,nodes,cellSkip,viewer ? &clipped : NULL,cellCapacity,cellFirst,cellCount,&back))
+		return false;
+	stats.cellOutsideCorners+=outside;
+	/* A skipped nonblocking frame didn't commit its writes. An unchanged camera keeps that
+	 * pending plan intact, but a replacement plan must start from an empty history. */
+	if (cellCopyPending) cityCellsDiscard(cellHistory);
+	const u32 last=cityBatchCount-1;
+	cellWrites=cityCellsReuse(cellHistory,cells.span,&cells.spans,cellFirst,cellCount,cellFirst[last]+cellCount[last]);
+	visibleOpaqueCount=opaqueDrawList(visibleOpaque,cellFirst,cellCount,&visibleOpaqueCorners,&visibleOpaqueSpans);
 	if (cut) {
 		memset(nodeIn,0,cells.nodes);
 		for (u32 i=0;i<nodes;i++) nodeIn[cellSelected[i]]=1;
@@ -867,7 +904,7 @@ void renderCityPrepare(const C3D_Mtx *projection,const C3D_Mtx *view,C3D_FVec ey
 		visibleOpaqueCount=visibleOpaqueSpans=visibleOpaqueCorners=visibleOpaqueTrimmed=visibleCount=0;
 		const bool planesValid=opaqueTrimPlanesValid(cityPlanes,eyeScale);
 		const bool trimOpaque=opaqueEdgeBounds && planesValid;
-		const CellViewer viewer={{eye.x,eye.y,eye.z},eyeScale,focalPixels(projection)};
+		const CellViewer viewer={{eye.x,eye.y,eye.z},eyeScale,focalPixels(projection),NULL,NULL};
 		const CellCut original={{eye.x,eye.y,eye.z},presentation ? presentFar : selectFar*farScale,
 		                        pvsCut ? cityPvsHidden(&pvs,&cells,visId) : NULL,NULL};
 		visibleFromCells=cells.nodes && planesValid && cellCapacity &&
@@ -969,8 +1006,8 @@ void renderCityDrawSky(RenderState *rs,const C3D_Mtx *skyProjection,C3D_FVec eye
 	 * the 2250 m dome are occluded behind Sky while closer Horizon faces draw in front. */
 	Mtx_LookAt(&skyView,eye,at,up,false);
 	C3D_SetAttrInfo(&rs->attrs);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locProjection,skyProjection);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locModelView,&skyView);
+	renderSetProjection(rs->locProjection,skyProjection);
+	renderSetModelView(rs->locModelView,&skyView);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER,rs->locUvScale,skyUvScale,skyUvScale,skyUvScale,skyUvScale);
 	C3D_SetBufInfo(&skyBufs);
 	setTexEnv();C3D_TexBind(0,&skyTexture);
@@ -1048,16 +1085,16 @@ static void drawHorizonBatches(RenderState *rs,const RenderExp *exp,bool transpa
 void renderCityDrawHorizonOpaque(RenderState *rs,const C3D_Mtx *view,const RenderExp *exp)
 {
 	if (!horizonOk) return;
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locProjection,&rs->projection);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locModelView,view);
+	renderSetProjection(rs->locProjection,&rs->projection);
+	renderSetModelView(rs->locModelView,view);
 	drawHorizonBatches(rs,exp,false,true);
 }
 
 void renderCityDrawHorizonTransparent(RenderState *rs,const C3D_Mtx *view,const RenderExp *exp)
 {
 	if (!horizonOk) return;
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locProjection,&rs->projection);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locModelView,view);
+	renderSetProjection(rs->locProjection,&rs->projection);
+	renderSetModelView(rs->locModelView,view);
 	drawHorizonBatches(rs,exp,true,true);
 }
 
@@ -1066,22 +1103,32 @@ void renderCityDrawHorizonFallback(RenderState *rs,const C3D_Mtx *horizonProject
 {
 	if (!horizonOk) return;
 	if (fogCity) C3D_FogLutBind(&horizonFogLut);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locProjection,horizonProjection);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locModelView,view);
+	renderSetProjection(rs->locProjection,horizonProjection);
+	renderSetModelView(rs->locModelView,view);
 	drawHorizonBatches(rs,exp,false,true);
 	drawHorizonBatches(rs,exp,true,true);
 	if (fogCity) C3D_FogLutBind(&cityFogLut);
 }
 
+/* Write back just the appended indices. Round the beginning down to a 128-byte boundary
+ * inside the aligned linear allocation, keeping the end inside it too. */
+static bool flushCityIndices(const u16 *index,MeshRange writes)
+{
+	if (!writes.count) return true;
+	const u32 first=writes.first & ~63u;
+	return R_SUCCEEDED(GSPGPU_FlushDataCache(index+first,(writes.first-first+writes.count)*sizeof *index));
+}
+
 /* On the main thread, after the frame has opened (the last one's reads are over): writes a newly planned list into the
  * index buffer. False: the cache write-back failed, and the tree is not used again this race. */
-static bool copyCityView(void)
+static bool copyCityView(bool flushRanges)
 {
 	if (!cellCopyPending) return true;
 	cellCopyPending=false;
 	cityCellsCopy(&cells,city.idx,cellIndex);
-	if (!visibleOpaqueCorners || R_SUCCEEDED(GSPGPU_FlushDataCache(cellIndex,visibleOpaqueCorners*sizeof *cellIndex)))
-		return true;
+	stats.cellPlanned+=visibleOpaqueCorners;
+	stats.cellWritten+=cellWrites.count;
+	if (!flushRanges || flushCityIndices(cellIndex,cellWrites)) return true;
 	diagLog("RENDER CELLS not used: index cache flush failed");
 	cellCapacity=0;
 	cachedCityView=false;
@@ -1090,12 +1137,12 @@ static bool copyCityView(void)
 
 /* Opaque and cut-out materials in file order. Expects the camera's projection and model view, and uv scale 1/64.
  * cutoutRef: the scene's punch-through reference, -1 for the default. */
-void renderCityDrawOpaque(const RenderExp *exp,int cutoutRef)
+void renderCityDrawOpaque(const RenderExp *exp,int cutoutRef,bool flushRanges)
 {
 	if (!cityOk) return;
 	if (fogCity) C3D_FogGasMode(GPU_FOG,GPU_PLAIN_DENSITY,false);
 	cullCityBackFaces(exp->nocull);
-	if (cityBatchCount && visibleFromCells && !copyCityView()) {
+	if (cityBatchCount && visibleFromCells && !copyCityView(flushRanges)) {
 		/* This once, every opaque material whole. */
 		visibleFromCells=false;
 		visibleOpaqueCount=visibleOpaqueSpans=visibleOpaqueCorners=0;
@@ -1172,7 +1219,7 @@ static void sortedTransparentIndices(const BlendedTriangle *triangles, u32 count
 /* Graded-alpha city surfaces follow all opaque geometry, including the car.
  * Triangles are sorted globally across materials, then batched where no overlapping pair changes order
  * (buildBlendedList); never write transparent depth. */
-void renderCityDrawTransparent(RenderState *rs,const C3D_Mtx *view,const RenderExp *exp)
+void renderCityDrawTransparent(RenderState *rs,const C3D_Mtx *view,const RenderExp *exp,bool flushRanges)
 {
 	if (transparentCityCount) stats.transparentCulled+=transparentCityCount-visibleCount;
 	if (!blendedCount || exp->notransp) return;
@@ -1182,7 +1229,7 @@ void renderCityDrawTransparent(RenderState *rs,const C3D_Mtx *view,const RenderE
 		transparentPlan=INDEX_PLAN_STATIC;
 		if (transparentIndexAvailable) {
 			sortedTransparentIndices(blended,blendedCount,transparentIndices);
-			if (R_SUCCEEDED(GSPGPU_FlushDataCache(transparentIndices,blendedCount * 3 * sizeof *transparentIndices)))
+			if (!flushRanges || R_SUCCEEDED(GSPGPU_FlushDataCache(transparentIndices,blendedCount * 3 * sizeof *transparentIndices)))
 				transparentPlan=INDEX_PLAN_SORTED;
 			else {
 				diagLog("TRANSPARENT static index fallback: index cache flush failed");
@@ -1196,7 +1243,7 @@ void renderCityDrawTransparent(RenderState *rs,const C3D_Mtx *view,const RenderE
 	if (sorted) stats.transparentIndexedFrames++;
 	/* Car materials can leave their finer UV scale active. */
 	C3D_FVUnifSet(GPU_VERTEX_SHADER,rs->locUvScale,1.0f/64,1.0f/64,1.0f/64,1.0f/64);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locModelView,view);
+	renderSetModelView(rs->locModelView,view);
 	setTexEnv();
 	if (fogCity) C3D_FogGasMode(GPU_FOG,GPU_PLAIN_DENSITY,false);
 	C3D_AlphaTest(true,GPU_GREATER,0);
@@ -1249,17 +1296,57 @@ void renderCityDrawTransparent(RenderState *rs,const C3D_Mtx *view,const RenderE
 	C3D_AlphaTest(false,GPU_ALWAYS,0);
 }
 
-/* Sky and every opaque material, with scene fog (mirrorFogLut) and without the main camera's visible list. */
-void renderCityDrawMirror(RenderState *rs,const C3D_Mtx *view,const C3D_Mtx *lens,const C3D_Mtx *skyLens,C3D_FVec eye,C3D_FVec at,bool skyDepth)
+/* The rear-view job owns its own lists and PVS decode buffer. A dropped frame or a
+ * failed target switch can leave a plan whose indices have never been submitted. */
+void renderCityPrepareMirror(const C3D_Mtx *view,const C3D_Mtx *lens,C3D_FVec eye)
 {
-	(void)at;
+	if (mirrorPlan.pending) cityCellsDiscard(mirrorHistory);
+	mirrorPlan.pending=false;
+	C3D_Mtx clip;
+	C3D_FVec *planes=mirrorPlan.planes;
+	Mtx_Multiply(&clip,lens,view);
+	makeDrawClipPlanes(planes,&clip);
+	const float eyeScale=positionScale((fpos){eye.x,eye.y,eye.z});
+	mirrorPlan.eyeScale=eyeScale;
+	if (cells.nodes && mirrorCellCapacity && opaqueTrimPlanesValid(planes,eyeScale)) {
+		static const float mirrorFactor[6]={0.9f,1.2f,2.6f,0.35f,10.0f,1.5f}; /* 0x8c114794 (E13 section 2, OBS) */
+		float plane[CITY_CELL_PLANES][4];
+		for (unsigned p=0;p<CITY_CELL_PLANES;p++) {
+			plane[p][0]=planes[p].x; plane[p][1]=planes[p].y; plane[p][2]=planes[p].z; plane[p][3]=planes[p].w;
+		}
+		const bool useCut=mirrorPvsHidden && roads && selectFar>0.0f;
+		CellCut mcut={{eye.x,eye.y,eye.z},selectFar*0.4f,NULL,mirrorFactor}; /* 0x8c109ffc = 0.4f (0x8c01d292, OBS) */
+		if (useCut) {
+			float mh;
+			const int mid=cityVisId(roads,eye.x,eye.z,&mh);
+			mcut.hidden=cityPvsDecode(&pvs,&cells,mid,&mirrorVisId,mirrorPvsHidden);
+		}
+		const u32 nodes=cityCellsSelectCut(&cells,plane,eyeScale,useCut ? &mcut : NULL,mirrorCellSelected);
+		const CellViewer mviewer={{eye.x,eye.y,eye.z},eyeScale,mirrorFocalPixels(lens),plane,NULL};
+		uint32_t mSpans=0;
+		if (cityCellsPlanInto(&cells,mirrorCellSelected,nodes,cellSkip,&mviewer,mirrorCellCapacity,
+		                      mirrorCellSpans,&mSpans,mirrorCellFirst,mirrorCellCount,NULL)) {
+			const u32 last=cityBatchCount-1;
+			const MeshRange writes=cityCellsReuse(mirrorHistory,mirrorCellSpans,&mSpans,mirrorCellFirst,mirrorCellCount,
+			                                      mirrorCellFirst[last]+mirrorCellCount[last]);
+			mirrorPlan.writes=writes;
+			mirrorPlan.spans=mSpans;
+			mirrorPlan.draws=opaqueDrawList(mirrorOpaque,mirrorCellFirst,mirrorCellCount,&mirrorPlan.corners,NULL);
+			mirrorPlan.pending=true;
+		}
+	}
+}
+
+/* Sky and every opaque material, with scene fog (mirrorFogLut) and without the main camera's visible list. */
+void renderCityDrawMirror(RenderState *rs,const C3D_Mtx *view,const C3D_Mtx *lens,const C3D_Mtx *skyLens,bool skyDepth,bool flushRanges)
+{
 	const bool depth=skyDepth && skyWorldDepth && skyTexOk && horizonOk;
 	C3D_FVUnifSet(GPU_VERTEX_SHADER,rs->locUvScale,1.0f/64,1.0f/64,1.0f/64,1.0f/64);
 	setTexEnv();
 	if (skyTexOk) {
 		/* 0x8c0764f0: Sky stands in world space in the mirror too. */
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locProjection,skyLens);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locModelView,view);
+		renderSetProjection(rs->locProjection,skyLens);
+		renderSetModelView(rs->locModelView,view);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER,rs->locUvScale,skyUvScale,skyUvScale,skyUvScale,skyUvScale);
 		C3D_SetBufInfo(&skyBufs);
 		C3D_TexBind(0,&skyTexture);
@@ -1281,98 +1368,59 @@ void renderCityDrawMirror(RenderState *rs,const C3D_Mtx *view,const C3D_Mtx *len
 	if (horizonOk) {
 		C3D_Mtx hLens;
 		Mtx_Persp(&hLens,2.0f*atanf(CAM_MIRROR_TAN_Y),CAM_MIRROR_ASPECT,0.5f,10000.0f,false);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locProjection,&hLens);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locModelView,view);
+		renderSetProjection(rs->locProjection,&hLens);
+		renderSetModelView(rs->locModelView,view);
 		drawHorizonBatches(rs,NULL,false,depth);
 		drawHorizonBatches(rs,NULL,true,depth);
-		if (depth) camMirrorDepthClear();   /* the city below uses the 0.5/900 lens */
+		if (depth) camMirrorDepthClear(flushRanges);   /* the city below uses the 0.5/900 lens */
 	}
-	C3D_Mtx clip;
-	C3D_FVec planes[DRAW_CLIP_PLANES];
-	Mtx_Multiply(&clip,lens,view);
-	makeDrawClipPlanes(planes,&clip);
-	const float eyeScale=positionScale((fpos){eye.x,eye.y,eye.z});
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locProjection,lens);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,rs->locModelView,view);
+	renderSetProjection(rs->locProjection,lens);
+	renderSetModelView(rs->locModelView,view);
 	/* The mirror's lens is not mirrored (camera_3ds shows the picture reversed), so the front side is the same. */
 	if (fogCity) C3D_FogGasMode(GPU_FOG,GPU_PLAIN_DENSITY,false);
 	cullCityBackFaces(false);
 	bool curTwoSided=false;
 	u32 boundPage=~0u;
 	bool usedCells=false;
-	if (cells.nodes && mirrorCellCapacity && opaqueTrimPlanesValid(planes,eyeScale)) {
-		static const float mirrorFactor[6]={0.9f,1.2f,2.6f,0.35f,10.0f,1.5f}; /* 0x8c114794 (E13 section 2, OBS) */
-		float plane[CITY_CELL_PLANES][4];
-		for (unsigned p=0;p<CITY_CELL_PLANES;p++) {
-			plane[p][0]=planes[p].x; plane[p][1]=planes[p].y; plane[p][2]=planes[p].z; plane[p][3]=planes[p].w;
-		}
-		const bool useCut=mirrorPvsHidden && roads && selectFar>0.0f;
-		CellCut mcut={{eye.x,eye.y,eye.z},selectFar*0.4f,NULL,mirrorFactor}; /* 0x8c109ffc = 0.4f (0x8c01d292, OBS) */
-		if (useCut) {
-			float mh;
-			const int mid=cityVisId(roads,eye.x,eye.z,&mh);
-			mcut.hidden=cityPvsDecode(&pvs,&cells,mid,&mirrorVisId,mirrorPvsHidden);
-		}
-		const u32 nodes=cityCellsSelectCut(&cells,plane,eyeScale,useCut ? &mcut : NULL,mirrorCellSelected);
-		const CellViewer mviewer={{eye.x,eye.y,eye.z},eyeScale,mirrorFocalPixels(lens)};
-		uint32_t mSpans=0;
-		if (cityCellsPlanInto(&cells,mirrorCellSelected,nodes,cellSkip,&mviewer,mirrorCellCapacity,
-		                      mirrorCellSpans,&mSpans,mirrorCellFirst,mirrorCellCount,NULL)) {
-			u32 mDraws=0,mCorners=0;
-			for (u32 i=0;i<opaqueBatchCount;i++) {
-				const u16 id=opaqueBatchIds[i];
-				if (!mirrorCellCount[id]) continue;
-				const CityBatch *batch=&cityBatches[id];
-				mCorners+=mirrorCellCount[id];
-				if (mDraws) {
-					OpaqueDraw *previous=&mirrorOpaque[mDraws-1];
-					const CityBatch *material=&cityBatches[previous->batch];
-					if (previous->first+previous->count==mirrorCellFirst[id] &&
-					    material->texture==batch->texture && material->mode==batch->mode &&
-					    material->twoSided==batch->twoSided &&
-					    meshPageOf(&city.pages,material->first)==meshPageOf(&city.pages,batch->first)) {
-						previous->count+=mirrorCellCount[id];
-						continue;
-					}
+	if (mirrorPlan.pending) {
+		mirrorPlan.pending=false;
+		cityCellsCopySpans(mirrorCellSpans,mirrorPlan.spans,city.idx,mirrorCellIndex);
+		stats.mirrorPlanned+=mirrorPlan.corners;
+		stats.mirrorWritten+=mirrorPlan.writes.count;
+		if (!flushRanges || flushCityIndices(mirrorCellIndex,mirrorPlan.writes)) {
+			int alphaMode=-1;
+			C3D_Tex *boundTexture=NULL;
+			for (u32 i=0;i<mirrorPlan.draws;i++) {
+				const OpaqueDraw *draw=&mirrorOpaque[i];
+				const CityBatch *batch=&cityBatches[draw->batch];
+				if (batch->twoSided!=curTwoSided) {
+					cullCityBackFaces(batch->twoSided);
+					curTwoSided=batch->twoSided;
 				}
-				mirrorOpaque[mDraws++]=(OpaqueDraw){mirrorCellFirst[id],mirrorCellCount[id],id};
-			}
-			cityCellsCopySpans(mirrorCellSpans,mSpans,city.idx,mirrorCellIndex);
-			if (!mCorners || R_SUCCEEDED(GSPGPU_FlushDataCache(mirrorCellIndex,mCorners*sizeof *mirrorCellIndex))) {
-				int alphaMode=-1;
-				C3D_Tex *boundTexture=NULL;
-				for (u32 i=0;i<mDraws;i++) {
-					const OpaqueDraw *draw=&mirrorOpaque[i];
-					const CityBatch *batch=&cityBatches[draw->batch];
-					if (batch->twoSided!=curTwoSided) {
-						cullCityBackFaces(batch->twoSided);
-						curTwoSided=batch->twoSided;
-					}
-					if ((int)batch->mode!=alphaMode) {
-						C3D_AlphaTest(batch->mode==1,GPU_GREATER,127);
-						alphaMode=(int)batch->mode;
-					}
-					if (batch->texture!=boundTexture) {
-						C3D_TexBind(0,batch->texture);
-						boundTexture=batch->texture;
-					}
-					const u32 page=meshPageOf(&city.pages,batch->first);
-					if (page!=boundPage) {
-						C3D_SetBufInfo(&city.page[page]);
-						boundPage=page;
-					}
-					C3D_DrawElements(GPU_TRIANGLES,draw->count,C3D_UNSIGNED_SHORT,mirrorCellIndex+draw->first);
+				if ((int)batch->mode!=alphaMode) {
+					C3D_AlphaTest(batch->mode==1,GPU_GREATER,127);
+					alphaMode=(int)batch->mode;
 				}
-				usedCells=true;
-			} else {
-				diagLog("RENDER MIRROR CELLS not used: index cache flush failed");
-				mirrorCellCapacity=0;
+				if (batch->texture!=boundTexture) {
+					C3D_TexBind(0,batch->texture);
+					boundTexture=batch->texture;
+				}
+				const u32 page=meshPageOf(&city.pages,batch->first);
+				if (page!=boundPage) {
+					C3D_SetBufInfo(&city.page[page]);
+					boundPage=page;
+				}
+				C3D_DrawElements(GPU_TRIANGLES,draw->count,C3D_UNSIGNED_SHORT,mirrorCellIndex+draw->first);
 			}
+			usedCells=true;
+		} else {
+			diagLog("RENDER MIRROR CELLS not used: index cache flush failed");
+			mirrorCellCapacity=0;
 		}
 	}
 	for (u32 i=0;!usedCells && i<opaqueBatchCount;i++) {
 		const u16 id=opaqueBatchIds[i];
-		if (drawBoundsOutside(&opaqueCityBounds[id],planes,eyeScale)) continue;
+		if (drawBoundsOutside(&opaqueCityBounds[id],mirrorPlan.planes,mirrorPlan.eyeScale)) continue;
 		if (cityBatches[id].twoSided!=curTwoSided) {
 			cullCityBackFaces(cityBatches[id].twoSided);
 			curTwoSided=cityBatches[id].twoSided;
@@ -1421,6 +1469,8 @@ void renderCityReset(void)
 	cellIndex=NULL;
 	cellSelected=NULL;cellFirst=cellCount=NULL;cellSkip=NULL;
 	cellCapacity=0;
+	cellHistory=mirrorHistory=NULL;
+	mirrorPlan.pending=false;
 	mirrorCellIndex=NULL;mirrorCellSelected=NULL;
 	mirrorCellFirst=mirrorCellCount=NULL;mirrorCellCapacity=0;
 	mirrorCellSpans=NULL;mirrorPvsHidden=NULL;mirrorVisId=-2;
@@ -1430,6 +1480,8 @@ void renderCityReset(void)
 
 void renderCityInvalidate(void)
 {
+	cityCellsDiscard(cellHistory);
+	cityCellsDiscard(mirrorHistory);
 	cachedCityView=false;
 	transparentPlan=INDEX_PLAN_PENDING;
 }
@@ -1462,6 +1514,8 @@ const CityStats *renderCityStats(void)
 
 void renderCityFree(void)
 {
+	free(cellHistory);cellHistory=NULL;
+	free(mirrorHistory);mirrorHistory=NULL;
 	free(opaqueEdgeBounds);opaqueEdgeBounds=NULL;
 	free(transparentCity);transparentCity=NULL;
 	free(blended);free(blendedNew);blended=blendedNew=NULL;

@@ -35,6 +35,7 @@ def check_pack(root, mode):
             raise ValueError(f"Invalid circuit entry for {circuit}")
         circuits[circuit] = folder
 
+    pack.check_open_routes((row.split("\t") for row in rows if row.startswith("A\t")), circuits)
     expected = len(pack.STARTER) if mode == "starter" else 253
     if len(circuits) != expected or pack.ROOT not in circuits or (
             mode == "starter" and set(circuits) != set(pack.STARTER)):
@@ -62,13 +63,26 @@ class TimeAttackTests(unittest.TestCase):
         struct.pack_into("<4sII", self.event, 0, b"MSRE", 2, 3)
         struct.pack_into("<4B4xii", self.event, 128, 2, 0, 0, 1, -1, -1)
 
+    def test_fresh_profile_can_start_time_attack(self):
+        opening = ("STJAMES 09", "TRAFALGAR 10", "FISHERMANS 34", "SHINJUKU 16")
+        records = [("A", str(i), name, "1", "0") for i, name in enumerate(opening)]
+        records.append(("A", "4", "PACIFIC 01", "0", "-8"))
+        self.assertEqual(len(set(pack.STARTER)), 8)
+        self.assertTrue({pack.ROOT, "PACIFIC 01", "PACIFIC 07", "ASAKUSA 11"} <= set(pack.STARTER))
+        pack.check_open_routes(records, pack.STARTER)
+        for route in opening:
+            with self.subTest(missing=route), self.assertRaisesRegex(ValueError, route):
+                pack.check_open_routes(records, set(pack.STARTER) - {route})
+        with self.assertRaisesRegex(ValueError, "disc revision"):
+            pack.check_open_routes(records[1:], pack.STARTER)
+
     def test_matching_scenes(self):
         check_pair(self.event, self.event)
 
     def test_missing_archived_night_event_cannot_fall_back_to_selected_event(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            records = []
+            records = [("A", str(i), name, "1") for i, name in enumerate(pack.TIME_ATTACK_OPEN)]
             for circuit in pack.STARTER:
                 flags = "4" if circuit == pack.ROOT else "8"
                 records.append(("K", circuit, "", "", flags, pack.frontend.pack_dir(circuit)))

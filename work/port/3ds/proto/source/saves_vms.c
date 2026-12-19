@@ -135,6 +135,17 @@ static void padded(uint8_t *dst, size_t n, const char *s, uint8_t pad)
     memcpy(dst, s, l < n ? l : n);
 }
 
+static uint8_t vmsIcon[SAVES_VMS_ART_BYTES];
+static bool vmsIconReady;
+
+bool savesVmsSetIcon(const uint8_t *art, size_t len)
+{
+    /* The pack verifier checks SHA-256. Detect a damaged SD read here too. */
+    vmsIconReady = art && len == sizeof vmsIcon && savesCrc16(art, len) == 0x7b57;
+    if (vmsIconReady) memcpy(vmsIcon, art, len);
+    return vmsIconReady;
+}
+
 size_t savesVmsBuild(const SavesProfile *p, uint8_t *out, size_t cap)
 {
     if (!p || !out || cap < SAVES_VMS_FILE_BYTES) return 0;
@@ -143,7 +154,10 @@ size_t savesVmsBuild(const SavesProfile *p, uint8_t *out, size_t cap)
     padded(out + 0x10, 32, "Metropolis Street Racer", ' ');
     padded(out + 0x30, 16, "MSR", 0);
     put16(out + 0x40, SAVES_VMS_ICONS);
-    put16(out + 0x42, 0);
+    if (vmsIconReady) {
+        put16(out + 0x42, 1);
+        memcpy(out + 0x60, vmsIcon, sizeof vmsIcon);
+    }
     put16(out + 0x44, 0);
     put32(out + 0x48, SAVES_DATA_SIZE);
     memcpy(out + SAVES_VMS_HEADER + SAVES_VMS_ICONS * SAVES_VMS_ICON_BYTES, p->data, SAVES_DATA_SIZE);
@@ -308,7 +322,8 @@ SavesParseStatus savesFileParse(const uint8_t *buf, size_t len, bool strict, Sav
 {
     static SavesProfile tmp;   /* AZ: 0x8404 B; static, the 3DS main stack is 32 KiB (one save op at a time) */
     size_t used = 0;
-    SavesParseStatus r = savesVmsParse(buf, len, p ? &tmp : NULL, &used);
+    /* A bare import derives settings from this VMS even if the caller only wants settings. */
+    SavesParseStatus r = savesVmsParse(buf, len, (p || (s && !strict)) ? &tmp : NULL, &used);
     if (r != SAVES_PARSE_OK) return r;
     const uint8_t *t = NULL, *records = NULL;
     bool progress = false;

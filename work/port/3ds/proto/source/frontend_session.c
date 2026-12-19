@@ -430,6 +430,23 @@ static uint64_t vehicleChoiceKey(const MenusVehicle *vehicle)
 	return hash ? hash : 1;
 }
 
+/* The Full race pack replaces the shared menu mesh (*_FEC) with the matching race
+ * mesh (*_RAC). Keep the original identity on disk so both builds can read the
+ * selection. Never substitute a different car, roof, paint, model stem or slug. */
+static uint64_t compatibleVehicleKey(const MenusVehicle *v)
+{
+	if (!v || !v->sharedCircuit || !v->renderModel) return 0;
+	const size_t n = strlen(v->renderModel);
+	char model[64];
+	if (n <= 8 || n >= sizeof model || (strcmp(v->renderModel + n - 8, ".HRD_RAC") &&
+	    strcmp(v->renderModel + n - 8, ".SFT_RAC") && strcmp(v->renderModel + n - 8, ".NRM_RAC"))) return 0;
+	memcpy(model, v->renderModel, n - 3);
+	memcpy(model + n - 3, "FEC", 4);
+	MenusVehicle original = *v;
+	original.renderModel = model;
+	return vehicleChoiceKey(&original);
+}
+
 static uint64_t savedVehicleChoice(const SavesSettings *s)
 {
 	uint64_t key = 0;
@@ -475,7 +492,8 @@ void fsessSyncFlow(const FsessStore *s, MenusFlow *f)
 		f->vehicleChoice = 0;
 		f->vehicleSelectionMissing = savedChoice != 0;
 		for (int i = 0; f->vehicleSelectionMissing && f->pack && i < f->pack->vehicleCount; i++) {
-			if (vehicleChoiceKey(&f->pack->vehicles[i]) == savedChoice) {
+			const MenusVehicle *v = &f->pack->vehicles[i];
+			if (vehicleChoiceKey(v) == savedChoice || compatibleVehicleKey(v) == savedChoice) {
 				f->vehicleChoice = i + 1;
 				f->vehicleSelectionMissing = false;
 			}
@@ -587,6 +605,24 @@ void fsessSyncFlow(const FsessStore *s, MenusFlow *f)
 	memset(m->routeAvailable, 0, sizeof m->routeAvailable);
 	for (int i = 0; i < s->routeCount; ++i)
 		m->routeAvailable[i] = (savesRaceFlags(&s->profile, s->chapters.raceCount + i) & FLAG_AVAILABLE) != 0;
+	memset(f->trials.speed, 0, sizeof f->trials.speed);
+	if (f->pack && f->pack->trialAreaCount && s->catalogId && s->settings.catalogId == s->catalogId &&
+	    s->timeAttackCatalogId && s->settings.timeAttackCatalogId == s->timeAttackCatalogId &&
+	    (!s->saveAttempted || s->saveResult == SAVES_OK)) {
+		for (int i = 0; i < MENUS_SPEED_EVENTS; i++) {
+			int race = f->pack->speedEvent[i].race;
+			MenusSpeedRecord *row = &f->trials.speed[i];
+			row->best = savesTimeAttackBest(&s->profile, race);
+			char name[SAVES_NAME_BYTES + 1];
+			savesTimeAttackDetails(&s->profile, race, f->pack->speedEvent[i].split, name, row->splits);
+			size_t top = SAVES_OFF_BEST_RECORDS + (size_t)race * 16;
+			int32_t time = savesGetI32(&s->profile, top + 4);
+			if ((s->profile.data[top] & 8u) && time > 0 && time < SAVES_NO_TIME_MS) {
+				row->record = time;
+				savesDriverNameGet(&s->profile, race, row->driver);
+			}
+		}
+	}
 	f->timeAttackSaveMismatch = s->settings.timeAttackCatalogId &&
 	                            s->settings.timeAttackCatalogId != s->timeAttackCatalogId;
 	for (int i = 0; f->pack && i < f->pack->circuitCount; i++) {
@@ -629,7 +665,9 @@ void fsessPullFlow(FsessStore *s, const MenusFlow *f)
 	savesSetI32(&s->profile, SAVES_OFF_CURRENT_SLOT, slot);
 	/* The challenge car is not the player's until it is earned. */
 	if (!f->vehicleSelectionMissing && !f->carChallengeActive) {
-		const uint64_t key = vehicleChoiceKey(menusSelectedVehicle(f));
+		const MenusVehicle *v = menusSelectedVehicle(f);
+		const uint64_t original = compatibleVehicleKey(v);
+		const uint64_t key = original ? original : vehicleChoiceKey(v);
 		if (key != savedVehicleChoice(&s->settings)) {
 			for (unsigned i = 0; i < VEHICLE_CHOICE_KEY_BYTES; i++)
 				s->settings.reserved[VEHICLE_CHOICE_KEY_OFFSET + i] = (uint8_t)(key >> (8 * i));
@@ -732,8 +770,17 @@ void fsessNewGame(FsessStore *s, const MenusPack *pack)
 	s->held = true;
 }
 
+/* 0x8c06f046, single player: dirty, idle, bound. See V9-profile-screens-check
+ * sections 6-7. The SD binding also has catalog and unread-file guards. */
+SavesResult fsessSaveIfDirty(FsessStore *s)
+{
+	return s->dirty ? fsessSaveNow(s) : SAVES_OK;
+}
+
 SavesResult fsessSaveNow(FsessStore *s)
 {
+	/* Leave the outer transaction's result, backup and notices alone. */
+	if (s->writing) return SAVES_IO;
 	if (s->held) {
 		s->dirty = true;
 		s->saveAttempted = true;
@@ -741,6 +788,7 @@ SavesResult fsessSaveNow(FsessStore *s)
 	}
 	if (s->loadResult == SAVES_CATALOG_MISMATCH || s->saveResult == SAVES_CATALOG_MISMATCH)
 		return SAVES_CATALOG_MISMATCH;
+	s->writing = true;
 	/* 0x8c06f142 copies the console clock (hour, minute, second, day, month, year) into +0x5b4. */
 	const time_t now = time(NULL);
 	struct tm date;
@@ -779,6 +827,7 @@ SavesResult fsessSaveNow(FsessStore *s)
 	savesFsCloseSdmcScope(&scope);
 #endif
 	savesStepDone(&s->fs, "close-archive");
+	s->writing = false;
 	s->saveAttempted = true;
 	s->saveResult = r;
 	if (r == SAVES_CATALOG_MISMATCH) s->saveBlocked = true;
@@ -854,7 +903,7 @@ void fsessRaceStart(FsessStore *s, const MenusFlow *f)
 {
 	if (s->loadResult == SAVES_CATALOG_MISMATCH || s->saveResult == SAVES_CATALOG_MISMATCH) return;
 	const MenusLaunch *l = &f->launch;
-	if (l->freeDrive) return;
+	if (l->freeDrive || l->trialKind) return;
 	if (l->source != MENUS_SRC_CHAPTER) {
 		savesSetI32(&s->profile, SAVES_OFF_CURRENT_MODE, l->source == MENUS_SRC_QUICK ? 0xb : 5);
 		return;
@@ -900,7 +949,7 @@ SavesResult fsessCommitStage(FsessStore *s, const MenusFlow *f, const int32_t *t
 	if (s->loadResult == SAVES_CATALOG_MISMATCH || s->saveResult == SAVES_CATALOG_MISMATCH)
 		return SAVES_CATALOG_MISMATCH;
 	fsessCircuitAttempt(s, f, times);
-	return s->dirty ? fsessSaveNow(s) : SAVES_OK;
+	return fsessSaveIfDirty(s);
 }
 
 static float discardScoreCb(void *user, int race, const uint8_t record[16])
@@ -977,12 +1026,44 @@ SavesResult fsessDiscardCar(FsessStore *s, MenusFlow *f, int slot, float *lossOu
 	return res;
 }
 
+/* 0x8c0c7b30 sends kinds 9 and 10 straight to the lap writer via 0x8c0c3314.
+ * In particular, the street racing result and circuit-opening pass never runs.
+ * Keep the borrowed car in the launch, outside the bytes an autosave can capture. */
+static bool trialAttempt(FsessStore *s, const MenusFlow *f, const int32_t *times)
+{
+	const MenusLaunch *l = &f->launch;
+	const MenusPack *p = f->pack;
+	const MenusCircuit *c = menusFindCircuit(p, l->circuit);
+	const int car = l->trialCar.carIdent;
+	if (!times || !c || !c->timeAttackRecordEligible || !p->trialAreaCount || !f->trialVehicle ||
+	    l->source != MENUS_SRC_TIMEATTACK || l->mode != EVENT_TIME_ATTACK || l->raceIndex != -1 ||
+	    !s->catalogId || (s->settings.catalogId != s->catalogId &&
+	    (s->settings.catalogId || s->loadResult != SAVES_NOT_FOUND)) || !s->timeAttackCatalogId ||
+	    (s->settings.timeAttackCatalogId ? s->settings.timeAttackCatalogId != s->timeAttackCatalogId :
+	                                     s->settings.routeCatalogId != s->routeCatalogId) ||
+	    car < 0 || car >= s->carCount || car >= p->carCount ||
+	    strcmp(p->cars[car].ident, f->trialVehicle->carId)) return false;
+	int race = c->timeAttackRace, split = c->timeAttackSplit;
+	if (l->trialKind == MENUS_TRIAL_SPEED) {
+		if ((unsigned)l->speedCity >= MENUS_SPEED_EVENTS) return false;
+		race = p->speedEvent[l->speedCity].race;
+		split = p->speedEvent[l->speedCity].split;
+		if (race < 0 || race >= p->eventCount || p->events[race].mode != EVENT_TIME_ATTACK ||
+		    strcmp(p->events[race].circuits[0], c->circuit)) return false;
+	} else if (l->trialKind != MENUS_TRIAL_FILE) return false;
+	if (!savesTimeAttackImprove(&s->profile, race, split, times, (uint8_t)car)) return false;
+	s->settings.timeAttackCatalogId = s->timeAttackCatalogId;
+	s->dirty = true;
+	return true;
+}
+
 static bool circuitAttemptInner(FsessStore *s, const MenusFlow *f, const int32_t *times)
 {
 	if (s->loadResult == SAVES_CATALOG_MISMATCH || s->saveResult == SAVES_CATALOG_MISMATCH || !f->pack)
 		return false;
 	const MenusLaunch *l = &f->launch;
 	if (l->freeDrive || !l->circuit) return false;
+	if (l->trialKind) return trialAttempt(s, f, times);
 	if (s->extrasReady && s->routeCount > 0) {
 		const char *const *circuits = &l->circuit;
 		int count = 1;
@@ -1109,6 +1190,7 @@ static void keepRecords(FsessStore *s, int race)
 SavesResult fsessCommitResult(FsessStore *s, const FsessResult *r, MenusFlow *f, bool *recordStored)
 {
 	if (recordStored) *recordStored = false;
+	f->resultFinalChapter = false;
 	f->resultUnlockedCar = NULL;
 	f->resultBonus = f->resultBonusReward = NULL;
 	if (s->loadResult == SAVES_CATALOG_MISMATCH || s->saveResult == SAVES_CATALOG_MISMATCH)
@@ -1128,7 +1210,7 @@ SavesResult fsessCommitResult(FsessStore *s, const FsessResult *r, MenusFlow *f,
 			improved = fsessCircuitAttempt(s, f, r->timeAttackTimes);
 		else if (hired >= 0 && f->launch.source == MENUS_SRC_TIMEATTACK)
 			fsessCircuitAttempt(s, f, NULL);   /* quit in a hired car: nothing stored, the car goes back (E27) */
-		SavesResult res = s->dirty ? fsessSaveNow(s) : SAVES_OK;
+		SavesResult res = fsessSaveIfDirty(s);
 		if (improved) {
 			f->result.save = res == SAVES_OK ? MENUS_RESULT_SAVE_OK : MENUS_RESULT_SAVE_FAILED;
 			f->result.bestLapSaved = res == SAVES_OK;
@@ -1219,15 +1301,51 @@ SavesResult fsessCommitResult(FsessStore *s, const FsessResult *r, MenusFlow *f,
 		}
 	}
 	const bool needsSave = s->dirty;
-	SavesResult res = needsSave ? fsessSaveNow(s) : SAVES_OK;
+	SavesResult res = fsessSaveIfDirty(s);
 	if (!needsSave) f->result.save = MENUS_RESULT_SAVE_UNCHANGED;
 	fsessSyncFlow(s, f);
 	f->resultUnlocked = availableCount(s) - availBefore;
 	f->resultNewRace = f->resultUnlocked > 0;
 	f->resultChapterDone = savesHighestChapter(&s->profile) > chapterBefore;
+	/* The Final Chapter flag belongs to the actual unlock pass (0x8c0194ac
+	 * -> 0x8c0c4b70 -> 0x8c0c4e44). The preview can still include a prior
+	 * result which the race just replaced, even on a missed target. */
+	f->resultFinalChapter = career && passed && s->chapters.chapterCount >= 2 &&
+	    chapterBefore == s->chapters.chapterCount - 2 &&
+	    savesHighestChapter(&s->profile) == s->chapters.chapterCount - 1 &&
+	    savesGetI32(&s->profile, SAVES_OFF_FINAL_CHAPTER) != 0;
 	f->resultTargetMet = targetMet;
 	f->message = fsessSaveNoticeFor(s);
 	return res;
+}
+
+static bool raceGarageCar(const FsessStore *s, const MenusFlow *f, const char *carId, SavesGarageSlot *car)
+{
+	if (!carId || !f->pack || f->launch.watchDemo || f->launch.demoMode || f->launch.exhibition) return false;
+	/* A borrowed or forced car must not inherit an unrelated garage setting. */
+	const int slot = f->profile.garageSlot;
+	if (f->launch.trialKind) *car = f->launch.trialCar;
+	else if (f->carRecStaged && f->carChallengeActive) *car = f->carRec;
+	else if (f->carChallengeActive || savesGetI32(&s->profile, SAVES_OFF_HIRED_CAR) >= 0 ||
+	         slot < 0 || slot >= SAVES_GARAGE_SLOTS || !savesGarageGet(&s->profile, slot, car))
+		return false;
+	return car->used && car->carIdent >= 0 && car->carIdent < f->pack->carCount &&
+	       f->pack->cars[car->carIdent].ident && !strcmp(carId, f->pack->cars[car->carIdent].ident);
+}
+
+int fsessRaceWindows(const FsessStore *s, const MenusFlow *f, const char *carId)
+{
+	if (f->launch.watchDemo || f->launch.demoMode || f->launch.exhibition) return 1;
+	SavesGarageSlot car;
+	return raceGarageCar(s, f, carId, &car) ? savesWindowsLevel(car.windowsTint) : SAVES_WINDOWS_DEFAULT;
+}
+
+int fsessRaceRoof(const FsessStore *s, const MenusFlow *f, const char *carId, bool wet, bool night)
+{
+	SavesGarageSlot car;
+	if (!raceGarageCar(s, f, carId, &car)) return -1;
+	const int style = wet ? car.roofRain : night ? car.roofNight : car.roofDay;
+	return style >= 0 && style <= 2 ? style : 0;
 }
 
 int fsessCarChallengeSlot(const FsessStore *s)
@@ -1247,7 +1365,7 @@ int fsessCarChallengeSlot(const FsessStore *s)
 	return -1;
 }
 
-SavesResult fsessCommitCarChallenge(FsessStore *s, const FsessCarChallenge *c, bool *earned)
+static SavesResult applyCarChallenge(FsessStore *s, const FsessCarChallenge *c, bool *earned, bool writeNow)
 {
 	/* Profile words of the mode-8 results path that have no SAVES_OFF name. */
 	enum { OFF_CARS_EARNED = 0x57c, OFF_DISTANCE = 0x594, OFF_CAR_EARNED_PAGE = 0x1d0,
@@ -1284,7 +1402,9 @@ SavesResult fsessCommitCarChallenge(FsessStore *s, const FsessCarChallenge *c, b
 	savesSetI32(&s->profile, OFF_PASS, car.passFlag);
 	savesSetI32(&s->profile, OFF_ABORT, car.abortFlag);
 	if (state.record.flags & FLAG_TARGET) {
-		SavesGarageSlot slot = {.used = 1, .carIdent = c->car};
+		/* E74: use the same defaults as a fresh editor record when no page was staged. */
+		SavesGarageSlot slot = {.used = 1, .carIdent = c->car, .windowsTint = SAVES_WINDOWS_DEFAULT,
+		                        .transmission = 1, .abs = 1};
 		/* The car options page's record (E27): windows, transmission, ABS, colour and roofs the player chose. */
 		if (c->staged && c->staged->used && c->staged->carIdent == c->car) slot = *c->staged;
 		if (c->registration) strncpy(slot.registration, c->registration, sizeof slot.registration - 1);
@@ -1298,7 +1418,26 @@ SavesResult fsessCommitCarChallenge(FsessStore *s, const FsessCarChallenge *c, b
 		if (earned) *earned = true;
 	}
 	s->dirty = true;
-	return fsessSaveNow(s);
+	return writeNow ? fsessSaveNow(s) : SAVES_OK;
+}
+
+SavesResult fsessCommitCarChallenge(FsessStore *s, const FsessCarChallenge *c, bool *earned)
+{
+	return applyCarChallenge(s, c, earned, true);
+}
+
+/* The current car's selection key is part of the same award as the new
+ * garage record. Write them together so a win rotates the backup once. */
+static SavesResult saveChallengeFlow(FsessStore *s, MenusFlow *f, const FsessCarChallenge *c, bool *won)
+{
+	SavesResult res = applyCarChallenge(s, c, won, false);
+	f->carRecStaged = false;
+	/* Retail: a pass leaves the new car current, a failure leaves no car selected. */
+	if (*won) f->carChallengeActive = false;
+	else evcCancel(f);
+	f->profile.garageSlot = savesGetI32(&s->profile, SAVES_OFF_CURRENT_SLOT);
+	fsessPullFlow(s, f);
+	return res == SAVES_OK ? fsessSaveIfDirty(s) : res;
 }
 
 SavesResult fsessFinishCarChallenge(FsessStore *s, MenusFlow *f, bool completed, int32_t bestLapMs,
@@ -1310,14 +1449,7 @@ SavesResult fsessFinishCarChallenge(FsessStore *s, MenusFlow *f, bool completed,
 	    .targetMs = f->launch.targetMs, .completed = completed, .bestLapMs = bestLapMs, .distance = distance,
 	    .staged = f->carRecStaged ? &f->carRec : NULL};
 	if (!f->carChallengeActive) return SAVES_OK;
-	SavesResult res = fsessCommitCarChallenge(s, &c, &won);
-	f->carRecStaged = false;
-	/* Retail: a pass leaves the new car current, a failure leaves no car selected. */
-	if (won) f->carChallengeActive = false;
-	else evcCancel(f);
-	f->profile.garageSlot = savesGetI32(&s->profile, SAVES_OFF_CURRENT_SLOT);
-	fsessPullFlow(s, f);
-	if (res == SAVES_OK && s->dirty) res = fsessSaveNow(s);
+	SavesResult res = saveChallengeFlow(s, f, &c, &won);
 	const MenusRaceResult result = f->result;
 	fsessSyncFlow(s, f);
 	f->result = result;
@@ -1389,13 +1521,7 @@ SavesResult fsessGrantCarChallengeSkip(FsessStore *s, MenusFlow *f)
 	FsessCarChallenge c = {.race = f->selectedEvent, .car = f->carChallengeCar, .slot = f->carChallengeSlot,
 	    .targetMs = target, .completed = true, .bestLapMs = target,
 	    .staged = f->carRecStaged ? &f->carRec : NULL};
-	SavesResult res = fsessCommitCarChallenge(s, &c, &won);
-	f->carRecStaged = false;
-	if (won) f->carChallengeActive = false;
-	else evcCancel(f);
-	f->profile.garageSlot = savesGetI32(&s->profile, SAVES_OFF_CURRENT_SLOT);
-	fsessPullFlow(s, f);
-	if (res == SAVES_OK && s->dirty) res = fsessSaveNow(s);
+	SavesResult res = saveChallengeFlow(s, f, &c, &won);
 	fsessSyncFlow(s, f);
 	f->state = MENUS_GARAGE;
 	f->cursor = f->vehicleChoice;

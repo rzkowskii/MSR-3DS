@@ -59,7 +59,7 @@ def convert(files, pack):
         smpb = audio_extract.load_bank(bank, str(files))
         data = audio.bank_from_smpb(smpb, audio.ENGINE_PROGRAMS if bank in ENGINE_BANKS else ())
         (master / "sfx" / f"{bank}.mss").write_bytes(data)
-    (master / "audio.cfg").write_text(audio.settings_text(), encoding="ascii")
+    (master / "audio.cfg").write_text(audio.settings_text(), encoding="ascii", newline="\n")
     emitters = {}
     for circuit in [pack, *sorted((pack / "circuits").glob("*/"))]:
         meta = dict(s.split("=", 1) for s in (circuit / "manifest.txt").read_text(
@@ -74,13 +74,13 @@ def convert(files, pack):
                 share(src, dest / src.name)
             shutil.copyfile(master / "audio.cfg", dest / "audio.cfg")
         share(master / f"engine_layers_{engine}.msel", dest / "engine_layers.msel")
-        (dest / "selected_engine.txt").write_text(f"audio/sfx/{engine}.mss\n", encoding="ascii")
+        (dest / "selected_engine.txt").write_text(f"audio/sfx/{engine}.mss\n", encoding="ascii", newline="\n")
         selector = f"{city.AREAS.index(area) // 3}\n"
-        (dest / "radio_city.txt").write_text(selector, encoding="ascii")
+        (dest / "radio_city.txt").write_text(selector, encoding="ascii", newline="\n")
         if (circuit / "night").is_dir():
             night = circuit / "night/audio"
             night.mkdir(exist_ok=True)
-            (night / "radio_city.txt").write_text(selector, encoding="ascii")
+            (night / "radio_city.txt").write_text(selector, encoding="ascii", newline="\n")
         if area not in emitters:
             emitters[area] = city.emitters(image, area, master, hsi)
         (dest / "city_emitters.msae").write_bytes(emitters[area])

@@ -46,6 +46,7 @@ typedef struct {
 	unsigned long long opponentsEligible, opponentsDistant, opponentsOffscreen, opponentsDrawn;
 	unsigned long long highlightBasisFrames, highlightEligibleCorners, highlightPreparedCorners, highlightSubmittedCorners;
 	u32 highlightPeakGroups, highlightPeakCorners;
+	u32 wheelGroups, wheelDrawsSaved;  /* batches of posed opponent wheels, net draws avoided */
 	float wheelMatrixError;  /* render tests only */
 } CarStats;
 
@@ -78,7 +79,7 @@ RaceLoadStatus renderCarLoadLayers(const AssetConfig *assets,const char *vehicle
 bool renderCarLoadMaterials(const AssetConfig *assets,const char *vehicleRoot,RaceLoadView *loadView,RaceLoadControl *load);
 RaceLoadStatus renderCarLoadAttachments(const AssetConfig *assets,const char *vehicleRoot,bool vehicleView,
     RaceLoadView *loadView,RaceLoadControl *load,unsigned session,const char **error);
-RaceLoadStatus renderCarLoadInterior(const AssetConfig *assets,const char *vehicleRoot,bool vehicleView,
+RaceLoadStatus renderCarLoadInterior(const AssetConfig *assets,const char *vehicleRoot,bool vehicleView,int tint,
     RaceLoadView *loadView,RaceLoadControl *load,const char **error);
 /* Pose data and wheel parts. required: the parts must cover the body and four wheels. */
 RaceLoadStatus renderCarLoadParts(const AssetConfig *assets,const char *vehicleRoot,bool meshOk,bool required,
@@ -98,17 +99,17 @@ void renderCarDrawPlayer(RenderState *rs,const RenderCars *cars,bool drawScene,b
                          bool twoSided,bool sceneFog,bool *commandListOnly,RenderCarSubmit *submit);
 /* Snap the player's brake and reverse lamp fades to a posed car record (qa_campose.c). */
 void renderCarPrimeLamps(const uint8_t *record);
-/* Body highlight and glass of the player's car. Only after renderCarDrawPlayer in the same frame. */
-void renderCarDrawEffects(RenderState *rs,const RenderCars *cars,C3D_FVec eye,bool *commandListOnly);
+/* Draw the player's glass, highlight and lamps after the opaque geometry, without the night lift. */
+void renderCarDrawEffects(RenderState *rs,const RenderCars *cars,C3D_FVec eye,int fogLevel,
+                          bool tv,bool twoSided,bool *commandListOnly);
 /* Starts lighting the prepared opponents on the worker (render_worker.h). Call once the frame is open and before
  * renderCarDrawOpponents, which waits for it. */
 void renderCarLightOpponents(void);
-/* eye and fogLevel (the event's Fog 0..2): the opponents' glass; sceneFog: hardware fog table on bodies/drivers. */
-void renderCarDrawOpponents(RenderState *rs,C3D_FVec eye,int fogLevel,bool twoSided,bool sceneFog,
-                            bool *commandListOnly);
+void renderCarDrawOpponents(RenderState *rs,bool twoSided,bool sceneFog,bool *commandListOnly);
+void renderCarDrawOpponentEffects(RenderState *rs,C3D_FVec eye,int fogLevel,bool twoSided,bool *commandListOnly);
 /* The rear mirror's opponents, with the mirror camera's own detail levels, table fog, and 0.4x far axis cull
  * (0x8c01d292 / 0x8c0dcc0a; mirrorFar <= 0 disables the far axis cull). */
-void renderCarDrawMirror(RenderState *rs,const C3D_Mtx *view,const RenderCars *cars,C3D_FVec eye,int fogLevel,
+void renderCarDrawMirror(RenderState *rs,const C3D_Mtx *view,const C3D_Mtx *lens,const RenderCars *cars,C3D_FVec eye,int fogLevel,
                          bool twoSided,bool sceneFog,float mirrorFar,bool *commandListOnly);
 
 /* QA first-frame log: where the player's body sits in view space and whether the cull test would drop it. */
@@ -117,6 +118,7 @@ const char *renderCarProbeFirstFrame(bool drawCars,const C3D_FVec planes[DRAW_CL
 CarInfo renderCarInfo(void);
 const CarStats *renderCarStats(void);
 void renderCarPlaceVram(void);
+void renderCarPrepareRear(void);
 void renderCarFree(void);
 void renderCarFreeOpponents(void);
 

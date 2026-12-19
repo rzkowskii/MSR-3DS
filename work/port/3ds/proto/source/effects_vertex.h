@@ -18,7 +18,7 @@ typedef enum {
     EFFECT_BLEND_OPAQUE,   /* source */
     EFFECT_BLEND_ALPHA,    /* src*a + dst*(1-a) */
     EFFECT_BLEND_ADD,      /* src*a + dst */
-    EFFECT_BLEND_DARKEN,   /* dst*(1-src colour): the original's shadow and skid mark pass */
+    EFFECT_BLEND_DARKEN,   /* dst*(1-coverage): grey shadow and tread masks, colour writes only */
     EFFECT_BLEND_COUNT
 } EffectBlend;
 

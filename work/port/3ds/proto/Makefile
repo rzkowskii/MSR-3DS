@@ -19,6 +19,12 @@ else
 TARGET      := msr3ds
 BUILD       := build-loader
 endif
+# IMAGE=1 builds an ELF for an unencrypted homebrew CCI with assets in RomFS.
+# Keep every object separate, including the muted test variant.
+ifeq ($(IMAGE),1)
+TARGET      := $(TARGET)-image
+BUILD       := $(BUILD)-image
+endif
 SOURCES     := source
 DATA        := data
 RADIO_DIR   := ../lanes/r2-music
@@ -32,6 +38,9 @@ ARCH     := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 # -ffp-contract=off is required by the verified vehicle_*.c ports (no fused multiply-add); applied to every file.
 CFLAGS   := -g -Wall -O2 -mword-relocations -ffunction-sections -ffp-contract=off $(ARCH)
 CFLAGS  += $(INCLUDE) -D__3DS__
+ifeq ($(IMAGE),1)
+CFLAGS  += -DMSR_ROMFS
+endif
 # Reproducible build (lane 6.4): the sources never use __DATE__/__TIME__, absolute build paths are mapped away
 # (both spellings of the folder, /tmp and /private/tmp) and SOURCE_DATE_EPOCH is fixed, so two builds of the same
 # source give byte-identical .3dsx/.smdh/.elf wherever and whenever they run (tools/repro_build.sh checks it).
@@ -145,6 +154,12 @@ $(OFILES_SOURCES): $(HFILES)
 vehicle_gearbox.o vehicle_drivetrain.o: CFLAGS += -DvehicleHorizontalSpeed=vehicleGearboxHorizontalSpeed
 
 $(OUTPUT).elf: $(OFILES)
+
+# A change anywhere in the source tree changes the ID in these objects,
+# even when their included headers have not changed.
+main.o race_report.o race_tick.o: build-id.flag
+build-id.flag: FORCE
+	@printf '%s\n' "$$MSR_BUILD_ID" | cmp -s - $@ || printf '%s\n' "$$MSR_BUILD_ID" > $@
 
 packstamp.o: pack-strict.flag
 pack-strict.flag: FORCE

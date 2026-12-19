@@ -74,7 +74,7 @@ bool aiRaceNight(const CityDate *date, const char *circuit);
 const char *aiFieldLoad(AiField *out, const AiFieldRequest *request);
 /* SP Quick Race opponent field built from QrFieldPlan (E24 sec 1: Scale-sorted grid, STREET 1..5 plates). */
 const char *aiFieldLoadQuickRace(AiField *out, const char *packRoot, const char *sceneRoot, const char *circuit,
-                                 bool night, const char *playerRoot, const char *playerIdent,
+                                 bool night, bool wet, const char *playerRoot, const char *playerIdent,
                                  const MenusPack *pack, const QrFieldPlan *plan);
 /* Live AI-only WATCH DEMO / Options Demo opponent field (E24 sec 2: car 0..carCount-1 all AI). */
 const char *aiFieldLoadDemo(AiField *out, const char *packRoot, const char *sceneRoot, const char *circuit,

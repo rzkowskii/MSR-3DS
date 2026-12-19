@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>MSR-3DS • Disc Builder</title>
+  <link rel="icon" href="/icon.svg">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="icon-disc" viewBox="0 0 48 48">
+      <circle cx="24" cy="24" r="20"/><circle cx="24" cy="24" r="5"/>
+      <path d="M8 24a16 16 0 0 1 16-16m16 16a16 16 0 0 1-16 16M12 24a12 12 0 0 1 12-12m12 12a12 12 0 0 1-12 12"/>
+    </symbol>
+    <symbol id="icon-arrow" viewBox="0 0 24 24"><path d="M3 12h17m-7-7 7 7-7 7"/></symbol>
+    <symbol id="icon-folder" viewBox="0 0 24 24"><path d="M2 5a1 1 0 0 1 1-1h6l3 3h9a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1zM2 10h20"/></symbol>
+    <symbol id="icon-tick" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+    <symbol id="icon-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M9 9a3 3 0 1 1 5 2c-1 1-2 1-2 3m0 3v.1"/></symbol>
+    <symbol id="icon-lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 4v3"/></symbol>
+    <symbol id="icon-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+  </svg>
+  <div class="shell">
+    <header>
+      <div class="brand" aria-label="MSR 3DS"><i></i><i></i>MSR<span>3DS</span></div>
+      <span class="product">Disc Builder</span>
+      <nav aria-label="Builder">
+        <button id="guide"><svg><use href="#icon-help"/></svg> Help</button>
+        <button id="quit">Quit</button>
+      </nav>
+    </header>
+    <main>
+      <section class="source" aria-labelledby="source-label">
+        <h1 id="source-label"><b>01</b> Dreamcast disc</h1>
+        <div class="picture">
+          <img src="/race.png" alt="Gameplay on a San Francisco street in the 3DS port">
+          <div class="scene"><span>Metropolis Street Racer</span><small>San Francisco</small></div>
+        </div>
+        <input type="file" id="file" accept=".iso,.bin" multiple hidden>
+        <button id="drop" class="drop">
+          <svg viewBox="0 0 48 48"><use href="#icon-disc"/></svg>
+          <span><strong id="file-label">Drop your ISO here</strong>
+            <small id="file-info">or <u>browse files</u> to choose a disc image</small>
+          </span>
+        </button>
+        <p class="hint" id="edition">USA Rev A &nbsp;·&nbsp; ISO or Track 3 BIN</p>
+      </section>
+      <section aria-labelledby="build-label">
+        <h2 id="build-label"><b>02</b> Nintendo 3DS</h2>
+        <div id="options">
+          <fieldset class="sizes">
+            <legend>Game content</legend>
+            <div class="choices">
+              <label><input type="radio" name="mode" value="full" checked>
+                <span><strong>Full</strong><small>253 circuits</small></span></label>
+              <label><input type="radio" name="mode" value="starter">
+                <span><strong>Starter</strong><small>8 circuits</small></span></label>
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>Output</legend>
+            <div class="choices formats">
+              <label><input type="radio" name="output" value="3ds" checked>
+                <span><strong>.3ds</strong><small>Azahar</small></span></label>
+              <label><input type="radio" name="output" value="3dsx">
+                <span><strong>.3dsx</strong><small>SD folder</small></span></label>
+              <label><input type="radio" name="output" value="both">
+                <span><strong>Both</strong><small>Image + SD</small></span></label>
+            </div>
+          </fieldset>
+          <div class="destination">
+            <div class="caption">Save to</div>
+            <button id="folder"><svg><use href="#icon-folder"/></svg><span id="path">Finding a folder…</span><u>Change</u></button>
+            <div class="space" id="space"></div>
+          </div>
+          <button id="build" class="primary" disabled><span id="build-label-text">Build .3ds</span><svg><use href="#icon-arrow"/></svg></button>
+          <p class="fine" id="tool-info"></p>
+        </div>
+        <div id="working" hidden>
+          <div class="state-line"><span id="phase">Building</span><time id="elapsed"></time></div>
+          <h3 id="activity" aria-live="polite"></h3>
+          <progress aria-label="Current step" id="bar"></progress>
+          <p id="counts"></p>
+          <ol id="stages">
+            <li>Verify disc</li><li>Convert circuits and cars</li><li>Build scenery and audio</li><li>Package and check</li>
+          </ol>
+          <p class="fine">Keep this tab and the launcher open until the build finishes.</p>
+          <button class="secondary" id="cancel">Cancel build</button>
+        </div>
+        <div id="result" hidden>
+          <div class="success"><svg><use href="#icon-tick"/></svg></div>
+          <h3 id="finish-title">Ready to play</h3>
+          <p id="timing"></p>
+          <div class="paths" id="paths"></div>
+          <p id="advice"></p>
+          <button class="primary" id="show"><span>Open folder</span><svg><use href="#icon-folder"/></svg></button>
+          <button class="secondary" id="reset">Build another copy</button>
+        </div>
+        <div role="alert" id="error" hidden></div>
+        <details id="details" hidden><summary>Build details</summary><pre id="log"></pre></details>
+      </section>
+    </main>
+    <footer><svg><use href="#icon-lock"/></svg> Your disc and game files stay on this computer.<span>MSR-3DS</span></footer>
+  </div>
+  <dialog id="help-box" aria-labelledby="guide-title">
+    <button id="close" aria-label="Close help"><svg><use href="#icon-close"/></svg></button>
+    <h3 id="guide-title">Building your game</h3>
+    <p>Use your own <strong>Metropolis Street Racer (USA, Rev A)</strong> disc. Drop an ISO or the high-density Track 3 BIN here. For a GDI or CUE set, select Track 3 or drop the tracks together when one is labelled Track 3.</p>
+    <p><strong>Full</strong> includes all 253 circuits and 642 garage variants. <strong>Starter</strong> includes eight routes across all three cities, including all four opening Time Attack courses. Both include day and night scenery.</p>
+    <p><strong>Azahar</strong> opens MSR-3DS.3ds directly. The first image build downloads a small verified copy of makerom from Project_CTR on GitHub. The disc stays local.</p>
+    <p><strong>On a 3DS or 2DS</strong>, back up your saves first. Copy the complete msr3ds folder into /3ds/ on your SD card and use Homebrew Launcher.</p>
+    <p>The output goes into a new folder. Keep it private. Your original image is read only.</p>
+  </dialog>
+</body>
+</html>

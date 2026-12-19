@@ -211,6 +211,11 @@ static struct {
     AudioTap tap;
     int tapOn;                        /* hash every buffer (host, test runs, audio_tap=1); off on a console run */
     uint32_t adds, underruns, ndspFallback;
+    /* Accumulate at the refill site. Never format text or write to the card
+     * on an underrun. These counts cover one audio-player lifetime. */
+    struct {
+        u32 count, emptyReader, firstQueue, longUpdate, peakMs;
+    } gap[MUSIC_VOICES];
     struct {                          /* per-race cue counters for the AUDIO cues log line (see audioPlayerLog) */
         uint32_t engUpdates, engStarts;
         uint32_t engPops, engExtra[EXTRA_LOOPS], engExtraMissing, engExtraStolen;
@@ -229,7 +234,7 @@ static struct {
     float mixNow[CH_COUNT][2];        /* gain asked for each channel, before the headroom factor (0 after chClear) */
     u64 chEnd[CH_COUNT];              /* tick after which a one-shot is silent; 0 = looped, streamed or empty */
     float headroom;                   /* the common factor k (audioHeadroomStep) */
-    u64 headroomTick;
+    u64 headroomTick, musicTick;
     uint32_t flushFailures, readersRetired, hitches, hitchMaxMs;
     int readerPrio, readerCore;       /* what the last music reader thread was created with (-1 = none yet) */
     int depthNote[MUSIC_VOICES];      /* stream queue at init: 0 = preferred depth, 1 = fell back to STREAM_BUFS_FALLBACK, 2 = no queue */
@@ -528,7 +533,7 @@ int audioPlayerInit(const char *root, unsigned flags)
     applyCategories();
     A.streamGain = 1.0f;
     A.headroom = AUDIO_MIX_K0;
-    A.headroomTick = svcGetSystemTick();
+    A.musicTick = A.headroomTick = svcGetSystemTick();
     A.musicSetting = MUSIC_LEVEL_DEFAULT;
     A.contactRng = (uint32_t)svcGetSystemTick();
     A.wheelRng = A.contactRng ^ 0x5bd1e995u;
@@ -723,6 +728,12 @@ void audioPlayerLog(void (*line)(const char *text))
                  A.sink == AUDIO_SINK_NDSP ? "ndsp" : "null", (double)A.masterApplied, (double)A.masterMax, (double)A.mixMax,
                  A.plan.muteReasons | (A.userMute ? 0x8u : 0u), (unsigned long)A.adds, (unsigned long)A.underruns);
     line(s);
+    for (int v = 0; v < MUSIC_VOICES; ++v) if (A.gap[v].count) {
+        snprintf(s, sizeof(s), "AUDIO gaps voice=%d count=%lu reader_empty=%lu early=%lu delayed=%lu peak_ms=%lu",
+                 v, (unsigned long)A.gap[v].count, (unsigned long)A.gap[v].emptyReader,
+                 (unsigned long)A.gap[v].firstQueue, (unsigned long)A.gap[v].longUpdate, (unsigned long)A.gap[v].peakMs);
+        line(s);
+    }
     if (A.cue.engUpdates || A.cue.tyreTicks || A.cue.sfxPlays || A.cue.oppTicks) {
         char c[320];
         const float noMin = 1.0e8f;
@@ -1060,7 +1071,7 @@ static void musicMix(int voice)
     setMix(musicChannel(voice), v, v);   /* master is applied by the gate */
 }
 
-/* updateMusic, game thread: completes an async open once the reader has parsed the header (the DSP calls stay on this thread).
+/* updateMusic, game thread: completes an async open once the reader has primed the queue (the DSP calls stay on this thread).
  * Returns true when the voice is ready to take buffers. A failed clip stops the voice; the radio runner then sees a voice
  * that went idle having played nothing (radio_audio.c e_status), like a missing clip. */
 static bool finishMusicOpen(int voice, MusicVoice *m, MusicReader *r, int ch)
@@ -1072,6 +1083,11 @@ static bool finishMusicOpen(int voice, MusicVoice *m, MusicReader *r, int ch)
         audioPlayerMusicVoiceStop(voice);
         return false;
     }
+    /* Prime both reader slots before handing the first chunk to the DSP.
+     * Poll again next frame if the SD read is still in progress. A short
+     * clip (or read error) may finish with fewer than two slots filled. */
+    if (musicDepth(m) > 1 && __atomic_load_n(&r->written, __ATOMIC_ACQUIRE) < PREFETCH_BUFS &&
+        __atomic_load_n(&r->result, __ATOMIC_ACQUIRE) == MUSIC_READING) return false;
     const AudioMusicHeader h = r->hdr;
     /* The stream queue was allocated at init (musicQueueInit) for a stereo clip: an open never allocates. */
     if (!musicQueueFits(m, h.channels)) { audioPlayerMusicVoiceStop(voice); setStatus("music: no linear memory"); return false; }
@@ -1236,22 +1252,28 @@ void audioPlayerMusicVoicePause(int voice, int paused)
     if (hw()) ndspChnSetPaused(musicChannel(voice), m->paused || A.paused);
 }
 
-static void updateMusic(int voice)
+static void updateMusic(int voice, bool refillOnly)
 {
     MusicVoice *m = &A.music[voice];
     MusicReader *r = voiceReader(voice);
     int ch = musicChannel(voice);
-    reapRetiredReader(voice);
+    /* When a save is inside the FS service scope, do not join a reader,
+     * close a file or finish an open (even an open that failed). */
+    if (refillOnly) {
+        if (!m->on || m->opening) return;
+    } else reapRetiredReader(voice);
     nullAdvance(m);
     if (!m->on) return;
     if (m->opening && !finishMusicOpen(voice, m, r, ch)) return;
     int queuedBefore = 0, submitted = 0;
+    const u32 playedBefore = m->submittedFrames;
     for (int i = 0; i < musicDepth(m); i++) {
         int st = m->wb[i].status;
         if (st == NDSP_WBUF_QUEUED || st == NDSP_WBUF_PLAYING) queuedBefore++;
     }
     u32 consumed = __atomic_load_n(&r->consumed, __ATOMIC_RELAXED);
     u32 ready = __atomic_load_n(&r->written, __ATOMIC_ACQUIRE);
+    const bool readerEmpty = consumed == ready;
     for (int i = 0; i < musicDepth(m); i++) {
         ndspWaveBuf *wb = &m->wb[i];
         if (wb->status == NDSP_WBUF_QUEUED || wb->status == NDSP_WBUF_PLAYING) continue;
@@ -1271,7 +1293,17 @@ static void updateMusic(int voice)
     }
     u32 result = __atomic_load_n(&r->result, __ATOMIC_ACQUIRE);
     bool more = result == MUSIC_READING || consumed != __atomic_load_n(&r->written, __ATOMIC_ACQUIRE);
-    if (!queuedBefore && (submitted || more) && !m->starved) A.underruns++;
+    if (!queuedBefore && (submitted || more) && !m->starved) {
+        /* An empty DSP queue with a ready chunk means something different
+         * from finding the reader empty too. These flags can overlap. */
+        const u32 ms = elapsedMs(A.musicTick);
+        A.underruns++;
+        A.gap[voice].count++;
+        if (readerEmpty) A.gap[voice].emptyReader++;
+        if (playedBefore <= (u32)musicDepth(m) * STREAM_FRAMES) A.gap[voice].firstQueue++;
+        if (ms >= 100) A.gap[voice].longUpdate++;
+        if (ms > A.gap[voice].peakMs) A.gap[voice].peakMs = ms;
+    }
     m->starved = !queuedBefore && !submitted;
     if (!queuedBefore && !submitted && !more) {
         m->reportedFrames = m->submittedFrames;
@@ -1281,12 +1313,20 @@ static void updateMusic(int voice)
     }
 }
 
+void audioPlayerRefillMusic(void)
+{
+    if (!A.up) return;
+    for (int voice = 0; voice < MUSIC_VOICES; voice++) updateMusic(voice, true);
+    A.musicTick = svcGetSystemTick();
+}
+
 void audioPlayerUpdate(void)
 {
     if (!A.up) return;
     pollBankLoad();
-    for (int voice = 0; voice < MUSIC_VOICES; voice++) updateMusic(voice);
+    for (int voice = 0; voice < MUSIC_VOICES; voice++) updateMusic(voice, false);
     const u64 now = svcGetSystemTick();
+    A.musicTick = now;
     float ticks = (float)(now - A.headroomTick) * 30.0f / (float)SYSCLOCK_ARM11;
     A.headroomTick = now;
     headroomStep(ticks > 30.0f ? 30.0f : ticks);

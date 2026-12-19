@@ -320,7 +320,7 @@ def build_vehicle_only(source, out, circuit, *, car_id, roof, paint_name, render
     paint = exported_paint(out, paint_name)
     fields = vehicle_manifest_fields(out, circuit, car_id, paint, render_model, extent_model,
                                      layers, exported_vehicle_source(out))
-    (out / "vehicle_export.txt").write_text("MSRVEXPORT1\n" + fields, encoding="utf-8")
+    (out / "vehicle_export.txt").write_text("MSRVEXPORT1\n" + fields, encoding="utf-8", newline="\n")
     print(f"Vehicle assets ready at {out}")
     return paint, car_name, render_model
 
@@ -552,7 +552,7 @@ def build_assets(track, source, out, circuit, *, accept_caveats=False, city_text
         "sky_texture=textures/stjames_sky.tex\n"
         + sky_fields
         + (f"city_texture_archive={TEXTURE_ARCHIVE}\n" if city_texture_archive else ""),
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     print(f"== Pack ready for {circuit}")
     print("manifest: %s" % manifest)

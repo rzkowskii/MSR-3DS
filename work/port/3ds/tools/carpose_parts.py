@@ -62,7 +62,7 @@ def main():
     args=ap.parse_args();model=decode(args.model.read_bytes())
     text=wheel_pose_text(model)
     args.pack.mkdir(parents=True,exist_ok=True)
-    (args.pack/'carpose_parts.txt').write_text(text)
+    (args.pack/'carpose_parts.txt').write_text(text, encoding='utf-8', newline='\n')
     sys.stdout.write(text)
 
 if __name__=='__main__':main()

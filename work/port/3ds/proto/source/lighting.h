@@ -30,7 +30,7 @@ typedef struct {uint32_t first,count;} LightingSpan;
 bool lightingPlateLoad(const char *path,uint32_t corners,LightingSpan *plate);
 /* Repaints the parts of the car mesh that the original draws with their own face colour, over a buffer already filled for the body.
  * part[0..3] wheels, [4..7] discs, [8..11] calipers, each group in the order FL, FR, RL, RR; side = {table[136], table[8]} of
- * lightingBuild; car = native record for the disc heat, NULL = cold. rgba holds lighting->count corners; alpha is written 255. */
-void lightingCarParts(const VehicleLighting *lighting,const uint8_t values[257],uint32_t face,const float side[2],const uint8_t *car,
+ * lightingBuild; car = native record for the disc heat, NULL = cold. rgba holds the indexed vertices. These parts use flat colours with alpha 255. */
+void lightingCarParts(uint32_t vertices,uint32_t face,const float side[2],const uint8_t *car,
                       const LightingSpan part[12],LightingSpan plate,bool night,uint8_t (*rgba)[4]);
 #endif
