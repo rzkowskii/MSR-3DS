@@ -77,8 +77,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            # The browser can leave while the last chunk is in flight after Cancel.
+            # Only the socket write is disposable. Conversion errors still reach an open tab.
+            self.close_connection = True
 
     def do_GET(self):
         if self.headers.get("Host") != self.server.host or self.path not in FILES:

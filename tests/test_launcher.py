@@ -1,6 +1,7 @@
 """Exercise the actual loopback launcher. No browser, network download or game required."""
 from html.parser import HTMLParser
 import http.client
+import io
 import json
 from pathlib import Path
 import sys
@@ -280,6 +281,48 @@ class WindowTests(LocalTests):
         self.assertEqual(self.request("/unknown")[0], 404)
         self.assertEqual(self.request("/show")[0], 400)
         self.assertEqual(self.job.phase, "idle")
+
+    def short_upload(self):
+        # Model a tab closing with half of its last chunk still in flight.
+        handler = object.__new__(launcher.Handler)
+        handler.server = self.app
+        handler.close_connection = False
+        handler.request_version = "HTTP/1.1"
+        handler.command, handler.path = "POST", "/chunk"
+        handler.requestline = "POST /chunk HTTP/1.1"
+        handler.headers = http.client.HTTPMessage()
+        for key, value in (("Host", self.app.host), ("Origin", self.app.origin),
+                           ("X-MSR-Session", self.app.session_id), ("Content-Length", "4"), ("X-Offset", "0")):
+            handler.headers[key] = value
+        handler.rfile, handler.wfile = io.BytesIO(b"di"), io.BytesIO()
+        return handler
+
+    def test_short_upload_still_reports_an_error_to_a_connected_tab(self):
+        self.job.prepare(self.args)
+        handler = self.short_upload()
+        handler.do_POST()
+        headers, body = handler.wfile.getvalue().split(b"\r\n\r\n", 1)
+        self.assertIn(b" 400 ", headers.splitlines()[0])
+        self.assertIn("Incomplete local transfer", json.loads(body)["error"])
+        self.assertEqual(self.job.done, 0)
+        self.assertEqual(self.job.phase, "reading")
+
+    def test_tab_disconnect_during_error_reply(self):
+        self.job.prepare(self.args)
+        self.job.cancel()
+        for responses in ([BrokenPipeError()], [None, ConnectionAbortedError()], [None, ConnectionResetError()]):
+            with self.subTest(disconnect=type(responses[-1]).__name__):
+                handler = self.short_upload()
+                with patch.object(handler.wfile, "write", side_effect=responses) as write:
+                    handler.do_POST()
+                self.assertEqual(write.call_count, len(responses))
+                self.assertTrue(handler.close_connection)
+                self.assertEqual(self.job.phase, "cancelled")
+                self.assertFalse(self.app.finished.is_set())
+        self.assertEqual(json.loads(self.request("/reset")[1])["state"], "idle")
+        self.assertEqual(self.request("/prepare", payload=self.args)[0], 200)
+        self.assertEqual(self.request("/chunk", payload=b"disc", **{"X-Offset": "0"})[0], 200)
+        self.assertEqual(self.job.done, 4)
 
     def test_quit_replies_before_ending_the_launcher(self):
         # The production loop can exit as soon as the handler sets finished.

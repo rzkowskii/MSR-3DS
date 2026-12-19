@@ -137,7 +137,7 @@ On New models you can also use **ZR / ZL** for the pedals and the **C Stick** to
   <img src="media/rain.png" width="45%" alt="A wet midnight start in San Francisco with brake lamps and shadows">
 </p>
 
-- **Disc Builder** · Parallel builds on Windows can now share city textures even while another circuit is reading them. If a build stops, open **Build details** to see the original conversion error. When you choose **Quit**, the builder sends its final reply before closing the local server.
+- **Disc Builder** · Parallel builds on Windows can now share city textures even while another circuit is reading them. If a build stops, open **Build details** to see the original conversion error. When you choose **Quit**, the builder sends its final reply before closing the local server. Closing the tab just after cancelling a transfer no longer prints a connection error in the terminal.
 - **Handheld settings** · In **Options → Settings**, press **Y** for **3DS setup**. Pick **400 Fast** or **800 Sharp** where available, choose the Circle Pad dead zone and adjust pedal response. Move the pad to try the live steering bar. **START** applies changes for this session. **Y** saves them to the SD card. **X** previews the defaults and **B** cancels. The two settings slots are separate from career saves.
 - **Night driving** · Keep **Original** lighting or choose **+** or **++** to brighten dark roads. Use the night button on the race dashboard to compare levels. Road shadows and tyre marks now darken only covered pixels, and tyre smoke fades at the edges. This targets the white rectangle reported beneath the car.
 - **Race performance** · The renderer reuses unchanged city geometry and starts rear-view work earlier. It combines car parts, track effects and adjacent updates to rival paint colours. The touch screen refreshes less often than the race display.
@@ -173,7 +173,7 @@ You can also pass an individual `msr.log` file or add `--json`. Look for your **
 
 | Tested | Result |
 | --- | --- |
-| Builder | All 70 tests passed on Apple silicon with Python 3.11, 3.13 and 3.15, and on Linux x64 with Python 3.13. Windows x64 under Wine passed 66 tests and skipped four that require POSIX tools or symbolic links |
+| Builder | All 72 tests passed on Apple silicon with Python 3.11, 3.13 and 3.15, and on Linux x64 with Python 3.13. Windows x64 under Wine passed 68 tests and skipped four that require POSIX tools or symbolic links |
 | Double-click launchers | The macOS `.command`, Windows `.cmd` under Wine and Linux `.desktop` via GIO opened the local builder from paths with spaces |
 | Starter conversion | The macOS drag-and-drop build from a multi-track BIN set matched the ISO builds on Linux x64 and Windows x64 under Wine. All 637 asset checksums agreed across the three builds with the same time zone |
 | Cancellation and retry | A test client cancelled an ISO transfer and retried it in the Linux x64 and Windows x64 launchers. Both produced a Starter `.3ds` and SD folder. All 637 asset checksums matched. The Windows test used three workers under Wine |
